@@ -161,16 +161,12 @@ void SyncModule::onSyncTalk(shared_ptr<SyncTalk> st)
             return;
         }
 
-        bool doAck = true;
+        bool doAck = false;
         {
             lock_guard<mutex> lock(_lomutex);
             map<const Synchronisation*, SynchronisationProcess*>::iterator i = _synchProcessMapping.find(synchronisation);
             if (i != _synchProcessMapping.end()) {
-                i->second->integrateSyncTalk(st, _ticks);
-            } else {
-                SynchronisationProcess* syncProc = new SynchronisationProcess(_clock, _myId, synchronisation, this);
-                _synchProcessMapping.insert(pair<const Synchronisation*, SynchronisationProcess*>(synchronisation, syncProc));
-                doAck = syncProc->integrateSyncTalk(st, _ticks);
+                doAck = i->second->integrateSyncTalk(st, _ticks);
             }
         }
         if (!sd.ack && st->senderID == sd.agentID && doAck) {
