@@ -234,15 +234,19 @@ def test_worker_reports_failure_when_sim_fails():
 
 
 def test_worker_handles_409_already_claimed_without_failing():
+    # A bare 409 without explicit already_finished/completed/failed fails safe as a claim conflict (exit 1).
     with MockConvexServer(_sample_job(), claim_status=409) as mock:
         cfg = WorkerConfig(
             match_id="match_123",
             convex_site_url=mock.url,
             worker_token="worker-secret",
         )
-        with pytest.raises(MatchAlreadyHandledError):
+        with pytest.raises(MatchClaimConflictError):
             run_match_job(cfg)
         assert mock.completion_payload is None
+        assert (
+            worker_main(["--match-id", "match_123", "--convex-url", mock.url, "--token", "worker-secret"]) == 1
+        )
 
 
 def test_worker_reports_timeout_as_failed(tmp_path: Path):
@@ -377,34 +381,43 @@ def test_worker_distinguishes_finished_409_from_active_claim_conflict_and_retrie
             worker_main(["--match-id", "match_123", "--convex-url", mock.url, "--token", "worker-secret"]) == 0
         )
 
-    # Active claim conflict 409 -> MatchClaimConflictError and CLI exit 1.
-    class ConflictServer(MockConvexServer):
-        def _make_handler(self):
-            class H(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                    pass
+    # Unknown / bare / plain-text / empty 409 bodies all fail safe as claim conflicts (exit 1).
+    for conflict_body in (
+        b'{"code": "already_claimed", "status": "running"}',
+        b'{"status": "claimed"}',
+        b'{"error": "match already claimed"}',
+        b"conflict",
+        b"",
+    ):
 
-                def do_POST(self) -> None:  # noqa: N802
-                    _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    body = json.dumps({"code": "already_claimed", "status": "running"}).encode("utf-8")
-                    self.send_response(409)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+        class ConflictServer(MockConvexServer):
+            def _make_handler(self):
+                raw_body = conflict_body
 
-            return H
+                class H(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                        pass
 
-    with ConflictServer(_sample_job()) as mock:
-        cfg = WorkerConfig(match_id="match_123", convex_site_url=mock.url, worker_token="worker-secret")
-        with pytest.raises(MatchClaimConflictError):
-            run_match_job(cfg)
-        assert (
-            worker_main(["--match-id", "match_123", "--convex-url", mock.url, "--token", "worker-secret"]) == 1
-        )
+                    def do_POST(self) -> None:  # noqa: N802
+                        _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                        self.send_response(409)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw_body)))
+                        self.end_headers()
+                        self.wfile.write(raw_body)
 
-    # Lost claim response (connection dropped after backend recorded claimId):
-    # retry with same claimId receives 200 and job payload.
+                return H
+
+        with ConflictServer(_sample_job()) as mock:
+            cfg = WorkerConfig(match_id="match_123", convex_site_url=mock.url, worker_token="worker-secret")
+            with pytest.raises(MatchClaimConflictError):
+                run_match_job(cfg)
+            assert (
+                worker_main(["--match-id", "match_123", "--convex-url", mock.url, "--token", "worker-secret"]) == 1
+            )
+
+    # Dropped TCP connection (RemoteDisconnected) after backend recorded claimId:
+    # retry loop catches HTTPException/OSError and succeeds with the same claimId.
     state: dict[str, Any] = {"claim_id": None, "calls": 0}
     job = _sample_job()
 
@@ -418,13 +431,8 @@ def test_worker_distinguishes_finished_409_from_active_claim_conflict_and_retrie
             cid = data.get("claimId")
             if state["claim_id"] is None:
                 state["claim_id"] = cid
-                # Simulate backend committing claim, then HTTP 503/lost response before client receives it.
-                body = b'{"error":"gateway lost response"}'
-                self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                # Simulate abrupt connection drop before sending any HTTP response.
+                self.close_connection = True
                 return
             assert cid == state["claim_id"]
             body = json.dumps(job).encode("utf-8")
@@ -453,6 +461,23 @@ def test_worker_distinguishes_finished_409_from_active_claim_conflict_and_retrie
         srv.shutdown()
         srv.server_close()
         th.join(timeout=5)
+
+
+def test_normalize_replay_header_handles_non_ascii_temp_dir(tmp_path: Path):
+    from alica_match_worker.worker import _normalize_replay_header
+
+    non_ascii_dir = tmp_path / "café_日本" / "team_0"
+    non_ascii_dir.mkdir(parents=True)
+    replay = tmp_path / "replay.jsonl"
+    raw_header = (
+        f'{{"format":"alica-sim-replay","match":{{"teams":[{{"name":"Blue","plans":["{non_ascii_dir}"]}}]}}}}\n'
+        '{"result":{"winner":"Blue"},"ticks":1}\n'
+    )
+    replay.write_bytes(raw_header.encode("utf-8"))
+    _normalize_replay_header(str(replay), [(0, str(non_ascii_dir))])
+    lines = replay.read_text(encoding="utf-8").splitlines()
+    header = json.loads(lines[0])
+    assert header["match"]["teams"][0]["plans"] == ["team_0"]
 
 
 def test_end_to_end_with_real_alica_sim_run_and_compile_service():

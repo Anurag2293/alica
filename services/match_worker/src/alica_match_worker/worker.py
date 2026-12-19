@@ -1,9 +1,23 @@
-"""Headless match worker bridging Convex match jobs and alica_sim_run."""
+"""Headless match worker bridging Convex match jobs and alica_sim_run.
+
+Convex worker HTTP contract (Bearer ``WORKER_TOKEN``):
+- ``POST /api/worker/claim`` with ``{"matchId": str, "claimId": str}``:
+  - ``200``: match job JSON payload. Must be idempotent when the same ``claimId``
+    re-claims an already-``running`` match (handles lost claim responses on retry).
+  - ``409`` with ``{"code": "already_finished"}`` or ``{"status": "completed"|"failed"}``:
+    raises ``MatchAlreadyFinishedError`` (CLI exits ``0``).
+  - Any other ``409`` (including ``{"code": "already_claimed"}``, ``{"status": "running"}``,
+    plain text, or empty body): raises ``MatchClaimConflictError`` (CLI exits ``1``).
+- ``POST /api/worker/upload-url`` with ``{"matchId": str}`` -> ``{"uploadUrl": str}``.
+- ``POST <uploadUrl>`` (``Content-Type: application/x-ndjson``) -> ``{"storageId": str}``.
+- ``POST /api/worker/complete`` with completion or failure payload.
+"""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -384,20 +398,24 @@ class ConvexWorkerClient:
                             conflict_data = parsed_err
                     except json.JSONDecodeError:
                         pass
-                    if conflict_data.get("code") == "already_claimed" or conflict_data.get("status") == "running":
-                        raise MatchClaimConflictError(err_body or "match is currently claimed by another worker") from err
-                    raise MatchAlreadyFinishedError(err_body or "match already finished") from err
+                    if conflict_data.get("code") == "already_finished" or conflict_data.get("status") in (
+                        "completed",
+                        "failed",
+                    ):
+                        raise MatchAlreadyFinishedError(err_body or "match already finished") from err
+                    raise MatchClaimConflictError(err_body or "match claim conflict") from err
                 if err.code in TRANSIENT_HTTP_CODES:
                     if attempt + 1 < attempts:
                         time.sleep(self.retry_backoff_seconds * (2**attempt))
                         continue
                     raise TransientBackendError(f"HTTP {err.code} from {path}: {err_body}") from err
                 raise WorkerExecutionError(f"HTTP {err.code} from {path}: {err_body}") from err
-            except urllib.error.URLError as err:
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
                 if attempt + 1 < attempts:
                     time.sleep(self.retry_backoff_seconds * (2**attempt))
                     continue
-                raise TransientBackendError(f"network error calling {path}: {err.reason}") from err
+                detail = getattr(err, "reason", None) or str(err) or err.__class__.__name__
+                raise TransientBackendError(f"network error calling {path}: {detail}") from err
         raise TransientBackendError(f"exhausted retries calling {path}")  # pragma: no cover
 
     def claim_match(self, match_id: str, claim_id: str | None = None) -> dict[str, Any]:
@@ -442,11 +460,12 @@ class ConvexWorkerClient:
                             continue
                         raise TransientBackendError(f"HTTP {err.code} uploading replay: {err_body}") from err
                     raise WorkerExecutionError(f"HTTP {err.code} uploading replay: {err_body}") from err
-                except urllib.error.URLError as err:
+                except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
                     if attempt + 1 < self.max_retries:
                         time.sleep(self.retry_backoff_seconds * (2**attempt))
                         continue
-                    raise TransientBackendError(f"network error uploading replay: {err.reason}") from err
+                    detail = getattr(err, "reason", None) or str(err) or err.__class__.__name__
+                    raise TransientBackendError(f"network error uploading replay: {detail}") from err
 
         storage_id = data.get("storageId")
         if not isinstance(storage_id, str) or not storage_id:
@@ -461,14 +480,18 @@ def _normalize_replay_header(replay_path: str, team_dirs: list[tuple[int, str]])
     """Replace ephemeral temp plan paths in replay header line 1 with stable team_N labels."""
     replacements: list[tuple[bytes, bytes]] = []
     for idx, team_dir in team_dirs:
-        stable = json.dumps(f"team_{idx}").encode("utf-8")
+        stable = json.dumps(f"team_{idx}", ensure_ascii=False).encode("utf-8")
         candidates = {
             os.path.abspath(team_dir),
             os.path.realpath(team_dir),
             os.path.normpath(team_dir),
         }
         for path_str in sorted(candidates, key=len, reverse=True):
-            replacements.append((json.dumps(path_str).encode("utf-8"), stable))
+            raw_utf8 = json.dumps(path_str, ensure_ascii=False).encode("utf-8")
+            ascii_escaped = json.dumps(path_str, ensure_ascii=True).encode("utf-8")
+            replacements.append((raw_utf8, stable))
+            if ascii_escaped != raw_utf8:
+                replacements.append((ascii_escaped, stable))
 
     tmp_path = f"{replay_path}.norm"
     with open(replay_path, "rb") as src, open(tmp_path, "wb") as dst:
