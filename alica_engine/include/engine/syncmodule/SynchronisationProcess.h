@@ -48,6 +48,7 @@ private:
     AgentId _myID;
     AlicaTime _lastTalkTime;
     AlicaTime _syncStartTime;
+    bool _hasTalked;
     bool _readyForSync;
     uint64_t _lastTick;
     std::vector<std::shared_ptr<SyncReady>> _receivedSyncReadys;

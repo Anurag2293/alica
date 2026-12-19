@@ -20,6 +20,7 @@ SynchronisationProcess::SynchronisationProcess(const AlicaClock& clock, AgentId 
         : _myID(myID)
         , _synchronisation(sync)
         , _syncModule(sm)
+        , _hasTalked(false)
         , _readyForSync(false)
         , _lastTick(0)
         , _myRow(nullptr)
@@ -122,8 +123,7 @@ bool SynchronisationProcess::isValid(uint64_t curTick)
 
     AlicaTime now = _clock.now();
 
-    if (_lastTalkTime != AlicaTime::zero()) // talked already
-    {
+    if (_hasTalked) {
         if ((now > _synchronisation->getTalkTimeOut() + _lastTalkTime) && !_readyForSync) {
             if (_myRow != nullptr) {
                 sendTalk(_myRow->getSyncData());
@@ -236,6 +236,7 @@ void SynchronisationProcess::sendTalk(const SyncData& sd)
     SyncTalk talk;
     talk.syncData.push_back(sd);
     _lastTalkTime = _clock.now();
+    _hasTalked = true;
     _syncModule->sendSyncTalk(talk);
 }
 
