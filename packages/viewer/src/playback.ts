@@ -135,6 +135,12 @@ export interface UsePlaybackOptions {
    * same identity (e.g. streaming snapshots), the cursor and play state stay.
    */
   replayKey?: unknown;
+  /**
+   * Whether the replay has finished loading/recording (e.g. `replay.result !== null`).
+   * While false, reaching the current frontier pauses at the frontier without looping
+   * and resumes automatically when later frames arrive.
+   */
+  isComplete?: boolean;
 }
 
 export interface PlaybackControls<TWorldFrame = Record<string, unknown>> {
@@ -188,6 +194,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     autoPlay = false,
     loop: initialLoop = false,
     replayKey,
+    isComplete = true,
   } = options;
   const hasReplayKey = options.replayKey !== undefined;
 
@@ -209,10 +216,23 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
   speedRef.current = speed;
   const loopRef = useRef(loop);
   loopRef.current = loop;
-  const boundsRef = useRef({ startTime, endTime, canPlay });
-  boundsRef.current = { startTime, endTime, canPlay };
+  const boundsRef = useRef({
+    frameCount: frames.length,
+    startTime,
+    endTime,
+    canPlay,
+    isComplete,
+  });
+  boundsRef.current = {
+    frameCount: frames.length,
+    startTime,
+    endTime,
+    canPlay,
+    isComplete,
+  };
   const lastRafNowRef = useRef<number | null>(null);
   const pendingAutoPlayRef = useRef<boolean>(Boolean(autoPlay && !canPlay));
+  const waitingAtFrontierRef = useRef<boolean>(false);
 
   const prevFramesRef = useRef(frames);
   const prevKeyRef = useRef(replayKey);
@@ -253,6 +273,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       pinnedRef.current = null;
       lastRafNowRef.current = null;
       pendingAutoPlayRef.current = Boolean(autoPlay && !canPlay);
+      waitingAtFrontierRef.current = false;
       setTime(startTime);
       setPinnedFrameIndex(null);
       setPlaying(Boolean(autoPlay && canPlay));
@@ -261,8 +282,33 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     if (pendingAutoPlayRef.current && canPlay) {
       pendingAutoPlayRef.current = false;
       setPlaying(true);
+      return;
     }
-  }, [frames, replayKey, hasReplayKey, startTime, canPlay, autoPlay]);
+    if (waitingAtFrontierRef.current && canPlay) {
+      if (endTime > timeRef.current) {
+        waitingAtFrontierRef.current = false;
+        setPlaying(true);
+      } else if (isComplete) {
+        waitingAtFrontierRef.current = false;
+        if (loopRef.current) {
+          timeRef.current = startTime;
+          pinnedRef.current = null;
+          setPinnedFrameIndex(null);
+          setTime(startTime);
+          setPlaying(true);
+        }
+      }
+    }
+  }, [
+    frames,
+    replayKey,
+    hasReplayKey,
+    startTime,
+    endTime,
+    canPlay,
+    isComplete,
+    autoPlay,
+  ]);
 
   useEffect(() => {
     if (!playing || !canPlay) {
@@ -280,26 +326,36 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       const deltaSeconds = (now - prevNow) / 1000;
-      const { startTime: curStart, endTime: curEnd } = boundsRef.current;
+      const {
+        startTime: curStart,
+        endTime: curEnd,
+        isComplete: curComplete,
+      } = boundsRef.current;
       const prevTime = timeRef.current;
+      const effectiveLoop = curComplete ? loopRef.current : false;
       const stepped = advancePlaybackTime(
         prevTime,
         deltaSeconds,
         speedRef.current,
         curStart,
         curEnd,
-        loopRef.current
+        effectiveLoop
       );
       if (stepped.time !== prevTime) {
         timeRef.current = stepped.time;
         pinnedRef.current = null;
         setPinnedFrameIndex(null);
         setTime(stepped.time);
+      } else if (!stepped.playing && pinnedRef.current !== null) {
+        // Advancing across trailing frames sharing endTime reaches the final frame.
+        pinnedRef.current = null;
+        setPinnedFrameIndex(null);
       }
       if (stepped.playing) {
         rafId = requestAnimationFrame(tick);
       } else {
         lastRafNowRef.current = null;
+        waitingAtFrontierRef.current = !curComplete;
         setPlaying(false);
       }
     };
@@ -314,6 +370,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       pendingAutoPlayRef.current = false;
+      waitingAtFrontierRef.current = false;
       const clamped = Math.max(startTime, Math.min(endTime, nextTime));
       timeRef.current = clamped;
       pinnedRef.current = null;
@@ -329,6 +386,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       pendingAutoPlayRef.current = false;
+      waitingAtFrontierRef.current = false;
       const clampedIdx = Math.max(
         0,
         Math.min(frames.length - 1, Math.trunc(index))
@@ -348,6 +406,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       pendingAutoPlayRef.current = false;
+      waitingAtFrontierRef.current = false;
       setPlaying(false);
       const currentSample = sampleReplayAtTime(frames, timeRef.current);
       const baseIndex =
@@ -371,46 +430,65 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     [frames]
   );
 
-  const play = useCallback(() => {
-    pendingAutoPlayRef.current = false;
-    if (!boundsRef.current.canPlay) {
-      return;
+  const startPlayback = useCallback(() => {
+    const {
+      canPlay: playable,
+      frameCount,
+      startTime: curStart,
+      endTime: curEnd,
+      isComplete: curComplete,
+    } = boundsRef.current;
+    if (!playable) {
+      return false;
     }
-    if (timeRef.current >= boundsRef.current.endTime) {
-      timeRef.current = boundsRef.current.startTime;
+    pendingAutoPlayRef.current = false;
+    const isAtFinalFrame =
+      pinnedRef.current !== null
+        ? pinnedRef.current >= frameCount - 1
+        : timeRef.current >= curEnd;
+    if (isAtFinalFrame) {
+      if (!curComplete && waitingAtFrontierRef.current) {
+        // Already caught up to a live streaming frontier: wait for more frames
+        // rather than jumping back to tick 0.
+        return false;
+      }
+      waitingAtFrontierRef.current = false;
+      timeRef.current = curStart;
       pinnedRef.current = null;
       setPinnedFrameIndex(null);
-      setTime(boundsRef.current.startTime);
+      setTime(curStart);
+    } else {
+      waitingAtFrontierRef.current = false;
     }
-    setPlaying(true);
+    return true;
   }, []);
+
+  const play = useCallback(() => {
+    if (startPlayback()) {
+      setPlaying(true);
+    }
+  }, [startPlayback]);
 
   const pause = useCallback(() => {
     pendingAutoPlayRef.current = false;
+    waitingAtFrontierRef.current = false;
     setPlaying(false);
   }, []);
 
   const togglePlay = useCallback(() => {
-    pendingAutoPlayRef.current = false;
     setPlaying((wasPlaying) => {
       if (wasPlaying) {
+        pendingAutoPlayRef.current = false;
+        waitingAtFrontierRef.current = false;
         return false;
       }
-      if (!boundsRef.current.canPlay) {
-        return false;
-      }
-      if (timeRef.current >= boundsRef.current.endTime) {
-        timeRef.current = boundsRef.current.startTime;
-        pinnedRef.current = null;
-        setPinnedFrameIndex(null);
-        setTime(boundsRef.current.startTime);
-      }
-      return true;
+      return startPlayback();
     });
-  }, []);
+  }, [startPlayback]);
 
   const restart = useCallback(() => {
     pendingAutoPlayRef.current = false;
+    waitingAtFrontierRef.current = false;
     timeRef.current = startTime;
     const idx = frames.length > 0 ? 0 : null;
     pinnedRef.current = idx;
@@ -420,6 +498,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
 
   const jumpToEnd = useCallback(() => {
     pendingAutoPlayRef.current = false;
+    waitingAtFrontierRef.current = false;
     setPlaying(false);
     timeRef.current = endTime;
     const idx = frames.length > 0 ? frames.length - 1 : null;

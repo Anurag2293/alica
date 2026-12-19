@@ -43,6 +43,12 @@ export interface MatchViewerProps<
   autoPlay?: boolean;
   loop?: boolean;
   enableKeyboardShortcuts?: boolean;
+  /**
+   * Opt in to page-wide shortcuts when nothing on the page is focused
+   * (intended for dedicated full-screen viewer pages). Off by default so
+   * embedded viewers never hijack page scrolling or sibling viewers.
+   */
+  globalKeyboardShortcuts?: boolean;
   className?: string;
   title?: string;
 }
@@ -71,8 +77,6 @@ function isInteractiveTarget(
   return interactive !== null && interactive !== root;
 }
 
-const activeShortcutViewers = new Set<HTMLElement>();
-
 function shortHash(hash: string): string {
   return hash.length > 12 ? hash.slice(0, 12) : hash;
 }
@@ -92,6 +96,7 @@ export function MatchViewer<
   autoPlay = false,
   loop = false,
   enableKeyboardShortcuts = true,
+  globalKeyboardShortcuts = false,
   className,
   title,
 }: MatchViewerProps<TWorldHeader, TWorldFrame, TWorldResult>) {
@@ -100,6 +105,7 @@ export function MatchViewer<
     autoPlay,
     loop,
     replayKey: replay.header,
+    isComplete: replay.result !== null,
   });
   const [showInfo, setShowInfo] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -123,11 +129,17 @@ export function MatchViewer<
         | "ctrlKey"
         | "altKey"
         | "shiftKey"
+        | "defaultPrevented"
         | "target"
         | "preventDefault"
       >
     ) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey
+      ) {
         return;
       }
       if (isEditableTarget(event.target)) {
@@ -217,14 +229,10 @@ export function MatchViewer<
 
   useEffect(() => {
     const el = sectionRef.current;
-    if (!enableKeyboardShortcuts || !el) {
+    if (!enableKeyboardShortcuts || !globalKeyboardShortcuts || !el) {
       return;
     }
-    activeShortcutViewers.add(el);
     const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (activeShortcutViewers.size !== 1) {
-        return;
-      }
       const active = document.activeElement;
       if (
         active !== null &&
@@ -241,9 +249,8 @@ export function MatchViewer<
     window.addEventListener("keydown", onWindowKeyDown);
     return () => {
       window.removeEventListener("keydown", onWindowKeyDown);
-      activeShortcutViewers.delete(el);
     };
-  }, [enableKeyboardShortcuts, applyShortcut]);
+  }, [enableKeyboardShortcuts, globalKeyboardShortcuts, applyShortcut]);
 
   const span = controls.endTime - controls.startTime;
   const canPlay = replay.frames.length > 1 && span > 0;

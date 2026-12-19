@@ -435,28 +435,49 @@ describe("MatchViewer", () => {
     }
   });
 
-  it("ignores key events bubbling from a portaled dialog and supports stage click / single-viewer shortcuts", () => {
+  it("ignores key events bubbling from a portaled dialog and keeps page-level shortcuts opt-in", () => {
     render(
-      <MatchViewer
-        replay={SAMPLE_REPLAY}
-        title="PortalViewer"
-        renderStage={({ sample }) => (
-          <div data-testid="stage-box">tick {sample?.frame.tick}</div>
-        )}
-        renderSidebar={() =>
-          createPortal(
-            <div role="dialog">
-              <button type="button">Close portal</button>
-            </div>,
-            document.body
-          )
-        }
-      />
+      <div>
+        <MatchViewer
+          replay={SAMPLE_REPLAY}
+          title="PortalViewer"
+          renderStage={({ sample }) => (
+            <div data-testid="stage-box">tick {sample?.frame.tick}</div>
+          )}
+          renderSidebar={() =>
+            createPortal(
+              <div role="dialog">
+                <button type="button">Close portal</button>
+              </div>,
+              document.body
+            )
+          }
+        />
+        <MatchViewer
+          replay={SAMPLE_REPLAY}
+          title="DisabledViewer"
+          enableKeyboardShortcuts={false}
+          renderStage={({ sample }) => (
+            <div data-testid="disabled-stage">tick {sample?.frame.tick}</div>
+          )}
+        />
+      </div>
     );
 
-    // Single viewer right after mount with body focused: Space/ArrowRight work.
+    // By default (globalKeyboardShortcuts=false), unfocused page keys are not hijacked.
+    const bodyEnd = new KeyboardEvent("keydown", {
+      key: "End",
+      bubbles: true,
+      cancelable: true,
+    });
+    document.body.dispatchEvent(bodyEnd);
+    expect(bodyEnd.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("stage-box").textContent).toBe("tick 0");
+
+    // Clicking a sibling viewer with shortcuts disabled must not advance the first viewer.
+    fireEvent.mouseDown(screen.getByTestId("disabled-stage"));
     fireEvent.keyDown(window, { key: "ArrowRight" });
-    expect(screen.getByTestId("stage-box").textContent).toBe("tick 1");
+    expect(screen.getByTestId("stage-box").textContent).toBe("tick 0");
 
     // Focused button inside a portal must not trigger viewer shortcuts or preventDefault.
     const closeBtn = screen.getByRole("button", { name: "Close portal" });
@@ -468,18 +489,145 @@ describe("MatchViewer", () => {
     });
     closeBtn.dispatchEvent(portalEv);
     expect(portalEv.defaultPrevented).toBe(false);
-    expect(screen.getByTestId("stage-box").textContent).toBe("tick 1");
+    expect(screen.getByTestId("stage-box").textContent).toBe("tick 0");
 
-    // Clicking the stage focuses the viewer section so shortcuts work again.
+    // Clicking the stage focuses the viewer section so shortcuts work cleanly.
     fireEvent.mouseDown(screen.getByTestId("stage-box"));
     expect(document.activeElement).toBe(
       screen.getByRole("region", { name: "PortalViewer" })
     );
     fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
-    expect(screen.getByTestId("stage-box").textContent).toBe("tick 2");
+    expect(screen.getByTestId("stage-box").textContent).toBe("tick 1");
   });
 
-  it("does not jump off a pinned shared-timestamp frame when pressing Play", () => {
+  it("supports opt-in globalKeyboardShortcuts while respecting defaultPrevented", () => {
+    render(
+      <MatchViewer
+        replay={SAMPLE_REPLAY}
+        title="FullPageViewer"
+        globalKeyboardShortcuts
+        renderStage={({ sample }) => (
+          <span data-testid="tick">{sample?.frame.tick}</span>
+        )}
+      />
+    );
+
+    const prevented = new KeyboardEvent("keydown", {
+      key: "ArrowRight",
+      bubbles: true,
+      cancelable: true,
+    });
+    prevented.preventDefault();
+    window.dispatchEvent(prevented);
+    expect(screen.getByTestId("tick").textContent).toBe("0");
+
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByTestId("tick").textContent).toBe("1");
+  });
+
+  it("resumes streamed playback when new frames arrive after catching up to the frontier", () => {
+    const callbacks = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextId++;
+        callbacks.set(id, cb);
+        return id;
+      });
+    const cancelSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        callbacks.delete(id);
+      });
+
+    try {
+      const builder = new ReplayBuilder();
+      builder.pushLine(
+        JSON.stringify({
+          format: "alica-sim-replay",
+          version: 1,
+          match: {
+            world: { plugin: "demo_world" },
+            seed: 5,
+            dt: 0.1,
+            duration: 2.0,
+            recordEvery: 1,
+            teams: [{ name: "Blue", players: [{ name: "b1", id: 1 }] }],
+          },
+          provenance: {
+            alicaSim: { version: "0.1.0", build: "abc" },
+            teams: { Blue: { plans: "aaaa", libraries: {} } },
+          },
+          world: { name: "demo", rulesVersion: "0.1.0" },
+        })
+      );
+      builder.pushLine(JSON.stringify({ t: 0, tick: 0 }));
+
+      const { rerender } = render(
+        <MatchViewer
+          replay={builder.snapshot()!}
+          autoPlay
+          loop
+          globalKeyboardShortcuts
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+
+      // Pressing Space while still at 1 frame must not cancel pending autoPlay.
+      fireEvent.keyDown(window, { key: " " });
+
+      builder.pushLine(JSON.stringify({ t: 0.1, tick: 1 }));
+      rerender(
+        <MatchViewer
+          replay={builder.snapshot()!}
+          autoPlay
+          loop
+          globalKeyboardShortcuts
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+      expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+
+      // Advance past t=0.1: streaming replay pauses at frontier without prematurely looping.
+      for (const now of [1000, 1100, 1200]) {
+        act(() => {
+          const pending = Array.from(callbacks.entries());
+          callbacks.clear();
+          for (const [, cb] of pending) {
+            cb(now);
+          }
+        });
+      }
+      expect(screen.getByTestId("time").textContent).toBe("0.100");
+      expect(screen.getByRole("button", { name: "Play" })).toBeTruthy();
+
+      // Appending new frames resumes playback automatically from the frontier.
+      builder.pushLine(JSON.stringify({ t: 0.5, tick: 5 }));
+      rerender(
+        <MatchViewer
+          replay={builder.snapshot()!}
+          autoPlay
+          loop
+          globalKeyboardShortcuts
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+      expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+      expect(screen.getByTestId("time").textContent).toBe("0.100");
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("does not jump off a pinned shared-timestamp frame when pressing Play (including trailing endTime)", () => {
     const dupReplay = parseReplay(
       [
         JSON.stringify({
@@ -500,9 +648,9 @@ describe("MatchViewer", () => {
           world: { name: "demo", rulesVersion: "0.1.0" },
         }),
         JSON.stringify({ t: 0, tick: 0 }),
-        JSON.stringify({ t: 0.5, tick: 1 }),
-        JSON.stringify({ t: 0.5, tick: 2 }),
-        JSON.stringify({ t: 1.0, tick: 3 }),
+        JSON.stringify({ t: 1.0, tick: 1 }),
+        JSON.stringify({ t: 1.0, tick: 2 }),
+        JSON.stringify({ result: { winner: "Blue" }, ticks: 2 }),
       ].join("\n")
     );
 
