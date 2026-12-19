@@ -42,6 +42,12 @@ export interface MatchViewerProps<
   initialSpeed?: number;
   autoPlay?: boolean;
   loop?: boolean;
+  /**
+   * Set true while more frames may still be appended to this replay.
+   * Defaults to false so finished files without a result trailer still
+   * support looping and restarting from Play at the end.
+   */
+  streaming?: boolean;
   enableKeyboardShortcuts?: boolean;
   /**
    * Opt in to page-wide shortcuts when nothing on the page is focused
@@ -95,6 +101,7 @@ export function MatchViewer<
   initialSpeed = 1,
   autoPlay = false,
   loop = false,
+  streaming = false,
   enableKeyboardShortcuts = true,
   globalKeyboardShortcuts = false,
   className,
@@ -105,7 +112,7 @@ export function MatchViewer<
     autoPlay,
     loop,
     replayKey: replay.header,
-    isComplete: replay.result !== null,
+    streaming,
   });
   const [showInfo, setShowInfo] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);

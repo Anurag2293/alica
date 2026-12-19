@@ -136,11 +136,12 @@ export interface UsePlaybackOptions {
    */
   replayKey?: unknown;
   /**
-   * Whether the replay has finished loading/recording (e.g. `replay.result !== null`).
-   * While false, reaching the current frontier pauses at the frontier without looping
-   * and resumes automatically when later frames arrive.
+   * Set true while more frames may still be appended to this replay. While
+   * streaming, reaching the current frontier keeps `playing` active (so the
+   * user can still Pause it) without looping prematurely, and resumes
+   * automatically as soon as later frames arrive. Defaults to false.
    */
-  isComplete?: boolean;
+  streaming?: boolean;
 }
 
 export interface PlaybackControls<TWorldFrame = Record<string, unknown>> {
@@ -194,7 +195,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     autoPlay = false,
     loop: initialLoop = false,
     replayKey,
-    isComplete = true,
+    streaming = false,
   } = options;
   const hasReplayKey = options.replayKey !== undefined;
 
@@ -221,18 +222,17 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     startTime,
     endTime,
     canPlay,
-    isComplete,
+    streaming,
   });
   boundsRef.current = {
     frameCount: frames.length,
     startTime,
     endTime,
     canPlay,
-    isComplete,
+    streaming,
   };
   const lastRafNowRef = useRef<number | null>(null);
   const pendingAutoPlayRef = useRef<boolean>(Boolean(autoPlay && !canPlay));
-  const waitingAtFrontierRef = useRef<boolean>(false);
 
   const prevFramesRef = useRef(frames);
   const prevKeyRef = useRef(replayKey);
@@ -258,6 +258,14 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
   timeRef.current = effectiveTime;
   pinnedRef.current = effectivePinned;
 
+  const isAtFinalFrameNow =
+    effectivePinned !== null
+      ? effectivePinned >= frames.length - 1
+      : effectiveTime >= endTime;
+  const waitingAtFrontier =
+    streaming && playing && canPlay && isAtFinalFrameNow;
+  const shouldTick = playing && canPlay && !waitingAtFrontier;
+
   useEffect(() => {
     const changed = isReplayReset(
       prevKeyRef.current,
@@ -273,7 +281,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       pinnedRef.current = null;
       lastRafNowRef.current = null;
       pendingAutoPlayRef.current = Boolean(autoPlay && !canPlay);
-      waitingAtFrontierRef.current = false;
       setTime(startTime);
       setPinnedFrameIndex(null);
       setPlaying(Boolean(autoPlay && canPlay));
@@ -284,19 +291,15 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       setPlaying(true);
       return;
     }
-    if (waitingAtFrontierRef.current && canPlay) {
-      if (endTime > timeRef.current) {
-        waitingAtFrontierRef.current = false;
-        setPlaying(true);
-      } else if (isComplete) {
-        waitingAtFrontierRef.current = false;
-        if (loopRef.current) {
-          timeRef.current = startTime;
-          pinnedRef.current = null;
-          setPinnedFrameIndex(null);
-          setTime(startTime);
-          setPlaying(true);
-        }
+    // When streaming ends while sitting at the frontier, wrap if loop is on or stop.
+    if (!streaming && playing && canPlay && isAtFinalFrameNow) {
+      if (loopRef.current) {
+        timeRef.current = startTime;
+        pinnedRef.current = null;
+        setPinnedFrameIndex(null);
+        setTime(startTime);
+      } else {
+        setPlaying(false);
       }
     }
   }, [
@@ -304,14 +307,15 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     replayKey,
     hasReplayKey,
     startTime,
-    endTime,
     canPlay,
-    isComplete,
+    streaming,
+    playing,
+    isAtFinalFrameNow,
     autoPlay,
   ]);
 
   useEffect(() => {
-    if (!playing || !canPlay) {
+    if (!shouldTick) {
       lastRafNowRef.current = null;
       return;
     }
@@ -329,10 +333,10 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       const {
         startTime: curStart,
         endTime: curEnd,
-        isComplete: curComplete,
+        streaming: curStreaming,
       } = boundsRef.current;
       const prevTime = timeRef.current;
-      const effectiveLoop = curComplete ? loopRef.current : false;
+      const effectiveLoop = curStreaming ? false : loopRef.current;
       const stepped = advancePlaybackTime(
         prevTime,
         deltaSeconds,
@@ -355,14 +359,15 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         rafId = requestAnimationFrame(tick);
       } else {
         lastRafNowRef.current = null;
-        waitingAtFrontierRef.current = !curComplete;
-        setPlaying(false);
+        if (!curStreaming) {
+          setPlaying(false);
+        }
       }
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [playing, canPlay]);
+  }, [shouldTick]);
 
   const seek = useCallback(
     (nextTime: number) => {
@@ -370,7 +375,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       pendingAutoPlayRef.current = false;
-      waitingAtFrontierRef.current = false;
       const clamped = Math.max(startTime, Math.min(endTime, nextTime));
       timeRef.current = clamped;
       pinnedRef.current = null;
@@ -386,7 +390,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       pendingAutoPlayRef.current = false;
-      waitingAtFrontierRef.current = false;
       const clampedIdx = Math.max(
         0,
         Math.min(frames.length - 1, Math.trunc(index))
@@ -406,7 +409,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       pendingAutoPlayRef.current = false;
-      waitingAtFrontierRef.current = false;
       setPlaying(false);
       const currentSample = sampleReplayAtTime(frames, timeRef.current);
       const baseIndex =
@@ -436,7 +438,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       frameCount,
       startTime: curStart,
       endTime: curEnd,
-      isComplete: curComplete,
+      streaming: curStreaming,
     } = boundsRef.current;
     if (!playable) {
       return false;
@@ -446,19 +448,11 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       pinnedRef.current !== null
         ? pinnedRef.current >= frameCount - 1
         : timeRef.current >= curEnd;
-    if (isAtFinalFrame) {
-      if (!curComplete && waitingAtFrontierRef.current) {
-        // Already caught up to a live streaming frontier: wait for more frames
-        // rather than jumping back to tick 0.
-        return false;
-      }
-      waitingAtFrontierRef.current = false;
+    if (isAtFinalFrame && !curStreaming) {
       timeRef.current = curStart;
       pinnedRef.current = null;
       setPinnedFrameIndex(null);
       setTime(curStart);
-    } else {
-      waitingAtFrontierRef.current = false;
     }
     return true;
   }, []);
@@ -471,7 +465,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
 
   const pause = useCallback(() => {
     pendingAutoPlayRef.current = false;
-    waitingAtFrontierRef.current = false;
     setPlaying(false);
   }, []);
 
@@ -479,7 +472,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     setPlaying((wasPlaying) => {
       if (wasPlaying) {
         pendingAutoPlayRef.current = false;
-        waitingAtFrontierRef.current = false;
         return false;
       }
       return startPlayback();
@@ -488,7 +480,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
 
   const restart = useCallback(() => {
     pendingAutoPlayRef.current = false;
-    waitingAtFrontierRef.current = false;
     timeRef.current = startTime;
     const idx = frames.length > 0 ? 0 : null;
     pinnedRef.current = idx;
@@ -498,7 +489,6 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
 
   const jumpToEnd = useCallback(() => {
     pendingAutoPlayRef.current = false;
-    waitingAtFrontierRef.current = false;
     setPlaying(false);
     timeRef.current = endTime;
     const idx = frames.length > 0 ? frames.length - 1 : null;

@@ -525,7 +525,7 @@ describe("MatchViewer", () => {
     expect(screen.getByTestId("tick").textContent).toBe("1");
   });
 
-  it("resumes streamed playback when new frames arrive after catching up to the frontier", () => {
+  it("resumes streamed playback at the frontier when streaming=true and lets Pause cancel auto-resume", () => {
     const callbacks = new Map<number, FrameRequestCallback>();
     let nextId = 1;
     const rafSpy = vi
@@ -569,6 +569,7 @@ describe("MatchViewer", () => {
           replay={builder.snapshot()!}
           autoPlay
           loop
+          streaming
           globalKeyboardShortcuts
           renderStage={({ controls }) => (
             <span data-testid="time">{controls.time.toFixed(3)}</span>
@@ -585,6 +586,7 @@ describe("MatchViewer", () => {
           replay={builder.snapshot()!}
           autoPlay
           loop
+          streaming
           globalKeyboardShortcuts
           renderStage={({ controls }) => (
             <span data-testid="time">{controls.time.toFixed(3)}</span>
@@ -593,7 +595,121 @@ describe("MatchViewer", () => {
       );
       expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
 
-      // Advance past t=0.1: streaming replay pauses at frontier without prematurely looping.
+      // Advance past t=0.1: streaming replay holds at frontier with Pause still active (no premature loop).
+      for (const now of [1000, 1100, 1200]) {
+        act(() => {
+          const pending = Array.from(callbacks.entries());
+          callbacks.clear();
+          for (const [, cb] of pending) {
+            cb(now);
+          }
+        });
+      }
+      expect(screen.getByTestId("time").textContent).toBe("0.100");
+      expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+
+      // Appending new frames resumes advancing from the frontier automatically.
+      builder.pushLine(JSON.stringify({ t: 0.5, tick: 5 }));
+      rerender(
+        <MatchViewer
+          replay={builder.snapshot()!}
+          autoPlay
+          loop
+          streaming
+          globalKeyboardShortcuts
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+      for (const now of [1300, 1350]) {
+        act(() => {
+          const pending = Array.from(callbacks.entries());
+          callbacks.clear();
+          for (const [, cb] of pending) {
+            cb(now);
+          }
+        });
+      }
+      expect(Number(screen.getByTestId("time").textContent)).toBeGreaterThan(
+        0.1
+      );
+
+      // Explicit Pause at the frontier cancels automatic resume on future chunks.
+      fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+      expect(screen.getByRole("button", { name: "Play" })).toBeTruthy();
+      builder.pushLine(JSON.stringify({ t: 0.9, tick: 9 }));
+      rerender(
+        <MatchViewer
+          replay={builder.snapshot()!}
+          autoPlay
+          loop
+          streaming
+          globalKeyboardShortcuts
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+      expect(screen.getByRole("button", { name: "Play" })).toBeTruthy();
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("supports looping and Play-to-restart on finished replays without a result trailer", () => {
+    const callbacks = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextId++;
+        callbacks.set(id, cb);
+        return id;
+      });
+    const cancelSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        callbacks.delete(id);
+      });
+
+    try {
+      const noResultReplay = parseReplay(
+        [
+          JSON.stringify({
+            format: "alica-sim-replay",
+            version: 1,
+            match: {
+              world: { plugin: "demo_world" },
+              seed: 1,
+              dt: 0.1,
+              duration: 1.0,
+              recordEvery: 1,
+              teams: [{ name: "Blue", players: [{ name: "b1", id: 1 }] }],
+            },
+            provenance: {
+              alicaSim: { version: "0.1.0", build: "abc" },
+              teams: { Blue: { plans: "aaaa", libraries: {} } },
+            },
+            world: { name: "demo", rulesVersion: "0.1.0" },
+          }),
+          JSON.stringify({ t: 0, tick: 0 }),
+          JSON.stringify({ t: 0.1, tick: 1 }),
+        ].join("\n")
+      );
+      expect(noResultReplay.result).toBeNull();
+
+      render(
+        <MatchViewer
+          replay={noResultReplay}
+          autoPlay
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+
       for (const now of [1000, 1100, 1200]) {
         act(() => {
           const pending = Array.from(callbacks.entries());
@@ -606,21 +722,10 @@ describe("MatchViewer", () => {
       expect(screen.getByTestId("time").textContent).toBe("0.100");
       expect(screen.getByRole("button", { name: "Play" })).toBeTruthy();
 
-      // Appending new frames resumes playback automatically from the frontier.
-      builder.pushLine(JSON.stringify({ t: 0.5, tick: 5 }));
-      rerender(
-        <MatchViewer
-          replay={builder.snapshot()!}
-          autoPlay
-          loop
-          globalKeyboardShortcuts
-          renderStage={({ controls }) => (
-            <span data-testid="time">{controls.time.toFixed(3)}</span>
-          )}
-        />
-      );
+      // Clicking Play at the end restarts from 0.000 even when result is null.
+      fireEvent.click(screen.getByRole("button", { name: "Play" }));
+      expect(screen.getByTestId("time").textContent).toBe("0.000");
       expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
-      expect(screen.getByTestId("time").textContent).toBe("0.100");
     } finally {
       rafSpy.mockRestore();
       cancelSpy.mockRestore();
