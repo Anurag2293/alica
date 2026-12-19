@@ -161,20 +161,38 @@ bool SynchronisationProcess::integrateSyncTalk(std::shared_ptr<SyncTalk> talk, u
         {
             // find row matching the received data
             SyncRow* rowInMatrix = nullptr;
-            for (SyncRow* row : _syncMatrix) {
-                if (sd.conditionHolds == row->getSyncData().conditionHolds && sd.agentID == row->getSyncData().agentID &&
-                        sd.transitionID == row->getSyncData().transitionID) {
-                    rowInMatrix = row;
-                    break;
+            if (sd.ack) {
+                for (SyncRow* row : _syncMatrix) {
+                    if (sd.conditionHolds == row->getSyncData().conditionHolds && sd.agentID == row->getSyncData().agentID &&
+                            sd.transitionID == row->getSyncData().transitionID) {
+                        rowInMatrix = row;
+                        break;
+                    }
                 }
-            }
-
-            if (!rowInMatrix) {
-                SyncRow* newRow = new SyncRow(sd);
-                newRow->editReceivedBy().push_back(talk->senderID);
-                _syncMatrix.push_back(newRow);
-            } else {
+                if (!rowInMatrix) {
+                    // Do not fabricate a SyncRow from a stale ACK whose row no longer exists or changed.
+                    continue;
+                }
                 if (find(rowInMatrix->getReceivedBy().begin(), rowInMatrix->getReceivedBy().end(), talk->senderID) == rowInMatrix->getReceivedBy().end()) {
+                    rowInMatrix->editReceivedBy().push_back(talk->senderID);
+                }
+            } else {
+                for (SyncRow* row : _syncMatrix) {
+                    if (sd.agentID == row->getSyncData().agentID) {
+                        rowInMatrix = row;
+                        break;
+                    }
+                }
+                if (!rowInMatrix) {
+                    SyncRow* newRow = new SyncRow(sd);
+                    newRow->editReceivedBy().push_back(talk->senderID);
+                    _syncMatrix.push_back(newRow);
+                } else if (sd.conditionHolds != rowInMatrix->getSyncData().conditionHolds || sd.transitionID != rowInMatrix->getSyncData().transitionID) {
+                    rowInMatrix->setSyncData(sd);
+                    rowInMatrix->editReceivedBy().clear();
+                    rowInMatrix->editReceivedBy().push_back(talk->senderID);
+                } else if (find(rowInMatrix->getReceivedBy().begin(), rowInMatrix->getReceivedBy().end(), talk->senderID) ==
+                           rowInMatrix->getReceivedBy().end()) {
                     rowInMatrix->editReceivedBy().push_back(talk->senderID);
                 }
             }

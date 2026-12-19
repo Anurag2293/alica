@@ -53,9 +53,15 @@ private:
     const AlicaClock& _clock;
     unsigned long _ticks;
     std::mutex _lomutex; /**< Guards the access to the _synchProcessMapping */
+    struct SuccessfulSync
+    {
+        const Synchronisation* sync;
+        bool seenInTick;
+    };
+
     std::map<const Synchronisation*, SynchronisationProcess*>
-            _synchProcessMapping;                                  /**< Mapping from synchronisations to their ongoing synchronisation process */
-    std::list<const Synchronisation*> _successfulSynchronisations; /**< List of synchronisations that were achieved/successful */
+            _synchProcessMapping;                          /**< Mapping from synchronisations to their ongoing synchronisation process */
+    std::list<SuccessfulSync> _successfulSynchronisations; /**< Synchronisations achieved and pending consumption on the current tick */
     bool _maySendMessages;
 };
 

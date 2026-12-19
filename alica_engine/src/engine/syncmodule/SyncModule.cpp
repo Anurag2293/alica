@@ -53,6 +53,7 @@ void SyncModule::init()
 {
     lock_guard<mutex> lock(_lomutex);
     _ticks = 0;
+    _successfulSynchronisations.clear();
     _running = true;
     _myId = _teamManager.getLocalAgentID();
 }
@@ -70,6 +71,17 @@ void SyncModule::tick()
 {
     list<SynchronisationProcess*> endedSyncProcesses;
     lock_guard<mutex> lock(_lomutex);
+    // Expire any successful synchronisation that was already offered to PlanBase on the
+    // previous tick without being consumed (e.g., agent left the sync state before completion).
+    for (auto it = _successfulSynchronisations.begin(); it != _successfulSynchronisations.end();) {
+        if (it->seenInTick) {
+            it = _successfulSynchronisations.erase(it);
+        } else {
+            it->seenInTick = true;
+            ++it;
+        }
+    }
+
     // collect ended synchronisation processes
     for (auto iter : _synchProcessMapping) {
         if (!iter.second->isValid(_ticks)) {
@@ -116,7 +128,7 @@ void SyncModule::setSynchronisation(const Transition* trans, bool holds)
 void SyncModule::synchronisationDone(const Synchronisation* sync)
 {
     Logging::logDebug("SM") << "[(" << _myId << ")]: Synchronisation successful for ID: " << sync->getId();
-    _successfulSynchronisations.push_back(sync);
+    _successfulSynchronisations.push_back(SuccessfulSync{sync, false});
 }
 /**
  * Checks whether there is a successful synchronisation
@@ -129,12 +141,18 @@ void SyncModule::synchronisationDone(const Synchronisation* sync)
  */
 bool SyncModule::isTransitionSuccessfullySynchronised(const Transition* trans)
 {
-    list<const Synchronisation*>::iterator it = find(_successfulSynchronisations.begin(), _successfulSynchronisations.end(), trans->getSynchronisation());
-    if (it != _successfulSynchronisations.end()) {
-        _successfulSynchronisations.remove(trans->getSynchronisation());
-        return true;
+    lock_guard<mutex> lock(_lomutex);
+    const Synchronisation* sync = trans->getSynchronisation();
+    bool found = false;
+    for (auto it = _successfulSynchronisations.begin(); it != _successfulSynchronisations.end();) {
+        if (it->sync == sync) {
+            it = _successfulSynchronisations.erase(it);
+            found = true;
+        } else {
+            ++it;
+        }
     }
-    return false;
+    return found;
 }
 /**
  * Processes a syncTalk message.

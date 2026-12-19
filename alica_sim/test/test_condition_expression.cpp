@@ -821,5 +821,174 @@ TEST(ConditionExpressionTest, NonParticipatingThirdAgentDoesNotStallSyncTransiti
     fs::remove_all(dir);
 }
 
+TEST(ConditionExpressionTest, AbortedSyncCompletionIsNotConsumedOnLaterReentry)
+{
+    const fs::path dir = fs::temp_directory_path() / "alica_sim_sync_stale_token";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    writeTextFile(dir / "TaskRepository.tsk", R"json({
+      "comment": "", "id": 100, "name": "TaskRepository",
+      "tasks": [
+        {"comment": "", "id": 104, "name": "Play", "taskRepository": 100},
+        {"comment": "", "id": 101, "name": "Attack", "taskRepository": 100},
+        {"comment": "", "id": 102, "name": "Support", "taskRepository": 100}
+      ]
+    })json");
+    writeTextFile(dir / "RoleSet.rst", R"json({
+      "comment": "", "defaultPriority": 0.5, "defaultRoleSet": true, "id": 200, "name": "RoleSet",
+      "roles": [
+        {"characteristics": [], "comment": "", "id": 201, "name": "Striker", "roleSet": 200, "taskPriorities": {"TaskRepository.tsk#104": 0.9, "TaskRepository.tsk#101": 0.95, "TaskRepository.tsk#102": 0.1}},
+        {"characteristics": [], "comment": "", "id": 202, "name": "Supporter", "roleSet": 200, "taskPriorities": {"TaskRepository.tsk#104": 0.9, "TaskRepository.tsk#101": 0.1, "TaskRepository.tsk#102": 0.95}}
+      ]
+    })json");
+    writeTextFile(dir / "ConditionRepository.cnd", R"json({
+      "comment": "", "id": 300, "name": "ConditionRepository",
+      "conditions": [
+        {"blackboard": [], "comment": "", "conditionRepository": 300, "conditionString": "global.enter_prepare", "id": 301, "libraryName": "alica_expr", "name": "EnterPrepare"},
+        {"blackboard": [], "comment": "", "conditionRepository": 300, "conditionString": "global.abort_prepare", "id": 302, "libraryName": "alica_expr", "name": "AbortPrepare"},
+        {"blackboard": [], "comment": "", "conditionRepository": 300, "conditionString": "global.striker_ready", "id": 303, "libraryName": "alica_expr", "name": "StrikerReady"},
+        {"blackboard": [], "comment": "", "conditionRepository": 300, "conditionString": "global.sup_ready", "id": 304, "libraryName": "alica_expr", "name": "SupReady"}
+      ]
+    })json");
+    writeTextFile(dir / "TagBeh.beh", R"json({
+      "blackboard": [{"access": "input", "comment": "", "defaultValue": "", "id": 501, "key": "tag", "type": "std::string"}],
+      "comment": "", "deferring": 0, "eventDriven": false, "frequency": 20, "id": 500, "implementationName": "TagBeh",
+      "inheritBlackboard": false, "libraryName": "", "name": "TagBeh",
+      "postCondition": null, "preCondition": null, "runtimeCondition": null, "variables": []
+    })json");
+    writeTextFile(dir / "SyncMaster.pml", R"json({
+      "blackboard": [], "comment": "",
+      "entryPoints": [{"comment": "", "id": 601, "isDynamic": false, "maxCardinality": 2147483647, "minCardinality": 0, "name": "", "plan": 600, "positionWeb": {"x": 0, "y": 0}, "state": 602, "successRequired": false, "task": "TaskRepository.tsk#104"}],
+      "frequency": 0, "id": 600, "implementationName": "", "inheritBlackboard": false, "isInterface": false, "libraryName": "", "masterPlan": true, "name": "SyncMaster",
+      "preCondition": null, "runtimeCondition": null,
+      "states": [
+        {"comment": "", "confAbstractPlanWrappers": [{"abstractPlan": "SyncTeam.pml#400", "comment": "", "configuration": null, "id": 603, "keyMapping": {"input": [], "output": []}, "name": "Team"}], "entryPoint": 601, "id": 602, "inTransitions": [], "name": "Root", "outTransitions": [], "parentPlan": 600, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []}
+      ],
+      "synchronisations": [], "transitions": [], "utilityThreshold": 0.1, "variables": []
+    })json");
+    writeTextFile(dir / "SyncTeam.pml", R"json({
+      "blackboard": [], "comment": "",
+      "entryPoints": [
+        {"comment": "", "id": 401, "isDynamic": false, "maxCardinality": 1, "minCardinality": 0, "name": "", "plan": 400, "positionWeb": {"x": 0, "y": 0}, "state": 410, "successRequired": false, "task": "TaskRepository.tsk#101"},
+        {"comment": "", "id": 402, "isDynamic": false, "maxCardinality": 1, "minCardinality": 0, "name": "", "plan": 400, "positionWeb": {"x": 0, "y": 0}, "state": 413, "successRequired": false, "task": "TaskRepository.tsk#102"}
+      ],
+      "frequency": 0, "id": 400, "implementationName": "", "inheritBlackboard": false, "isInterface": false, "libraryName": "", "masterPlan": false, "name": "SyncTeam",
+      "preCondition": null, "runtimeCondition": null,
+      "states": [
+        {"comment": "", "confAbstractPlanWrappers": [], "entryPoint": 401, "id": 410, "inTransitions": [434], "name": "Idle", "outTransitions": [430], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []},
+        {"comment": "", "confAbstractPlanWrappers": [], "entryPoint": null, "id": 411, "inTransitions": [430], "name": "Prepare", "outTransitions": [431, 434], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []},
+        {"comment": "", "confAbstractPlanWrappers": [{"abstractPlan": "TagBeh.beh#500", "comment": "", "configuration": null, "id": 421, "keyMapping": {"input": [{"childKey": "tag", "parentKey": null, "value": "StrikerPass"}], "output": []}, "name": "W1"}], "entryPoint": null, "id": 412, "inTransitions": [431], "name": "Pass", "outTransitions": [], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []},
+        {"comment": "", "confAbstractPlanWrappers": [], "entryPoint": 402, "id": 413, "inTransitions": [], "name": "Open", "outTransitions": [432], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []},
+        {"comment": "", "confAbstractPlanWrappers": [{"abstractPlan": "TagBeh.beh#500", "comment": "", "configuration": null, "id": 423, "keyMapping": {"input": [{"childKey": "tag", "parentKey": null, "value": "SupporterReceive"}], "output": []}, "name": "W2"}], "entryPoint": null, "id": 414, "inTransitions": [432], "name": "Receive", "outTransitions": [], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []}
+      ],
+      "synchronisations": [
+        {"comment": "", "failOnSyncTimeout": false, "id": 440, "name": "PassSync", "plan": 400, "positionWeb": {"x": 0, "y": 0}, "syncTimeout": 2000, "syncedTransitions": [431, 432], "talkTimeout": 50}
+      ],
+      "transitions": [
+        {"comment": "", "condition": "ConditionRepository.cnd#301", "id": 430, "inState": 410, "keyMapping": {"input": [], "output": []}, "name": "", "outState": 411, "pointsWeb": [], "preCondition": {"comment": "", "conditionString": "", "enabled": true, "id": 450, "name": "", "quantifiers": [], "variables": []}, "synchronisation": null},
+        {"comment": "", "condition": "ConditionRepository.cnd#303", "id": 431, "inState": 411, "keyMapping": {"input": [], "output": []}, "name": "", "outState": 412, "pointsWeb": [], "preCondition": {"comment": "", "conditionString": "", "enabled": true, "id": 451, "name": "", "quantifiers": [], "variables": []}, "synchronisation": 440},
+        {"comment": "", "condition": "ConditionRepository.cnd#304", "id": 432, "inState": 413, "keyMapping": {"input": [], "output": []}, "name": "", "outState": 414, "pointsWeb": [], "preCondition": {"comment": "", "conditionString": "", "enabled": true, "id": 452, "name": "", "quantifiers": [], "variables": []}, "synchronisation": 440},
+        {"comment": "", "condition": "ConditionRepository.cnd#302", "id": 434, "inState": 411, "keyMapping": {"input": [], "output": []}, "name": "", "outState": 410, "pointsWeb": [], "preCondition": {"comment": "", "conditionString": "", "enabled": true, "id": 454, "name": "", "quantifiers": [], "variables": []}, "synchronisation": null}
+      ],
+      "utilityThreshold": 0.1, "variables": []
+    })json");
+
+    class AbortWorld : public World, public BlackboardAwareWorld
+    {
+    public:
+        std::string name() const override { return "abort_world"; }
+        std::string rulesVersion() const override { return "1"; }
+        void configure(const YAML::Node&, uint64_t) override {}
+        std::any addAgent(const AgentSpec& spec) override { return spec.id; }
+        void attachBlackboard(int64_t agentId, alica::Blackboard& bb) override { _bbs[agentId] = &bb; }
+        void sense(alica::AlicaTime now) override
+        {
+            const int64_t tMs = now.inMilliseconds();
+            // Window 1 [40ms, 120ms): striker enters Prepare and syncs with supporter, then aborts at 120ms.
+            // Window 2 [360ms, 600ms): striker re-enters Prepare with striker_ready=true while sup_ready=false.
+            const bool enterPrepare = (tMs >= 40 && tMs < 120) || tMs >= 360;
+            const bool abortPrepare = (tMs >= 120 && tMs < 360);
+            const bool strikerReady = (tMs >= 40 && tMs < 120) || tMs >= 360;
+            const bool supReady = (tMs >= 40 && tMs < 120);
+            for (auto& [id, bb] : _bbs) {
+                alica::LockedBlackboardRW w(*bb);
+                w.set("enter_prepare", enterPrepare);
+                w.set("abort_prepare", abortPrepare);
+                w.set("striker_ready", strikerReady);
+                w.set("sup_ready", supReady);
+            }
+        }
+        void step(alica::AlicaTime, alica::AlicaTime) override {}
+        bool finished() const override { return false; }
+        void writeHeader(JsonWriter&) const override {}
+        void writeFrame(JsonWriter&) const override {}
+        void writeResult(JsonWriter&) const override {}
+
+    private:
+        std::map<int64_t, alica::Blackboard*> _bbs;
+    };
+
+    std::vector<std::string> entered;
+    class TagBeh : public alica::BasicBehaviour
+    {
+    public:
+        TagBeh(alica::BehaviourContext& ctx, std::vector<std::string>& log)
+                : alica::BasicBehaviour(ctx)
+                , _log(log)
+        {
+        }
+        void run() override {}
+        void initialiseParameters() override { _log.push_back(alica::LockedBlackboardRO(*getBlackboard()).get<std::string>("tag")); }
+
+    private:
+        std::vector<std::string>& _log;
+    };
+    class TagCreator : public alica::IBehaviourCreator
+    {
+    public:
+        explicit TagCreator(std::vector<std::string>& log)
+                : _log(log)
+        {
+        }
+        std::unique_ptr<alica::BasicBehaviour> createBehaviour(int64_t, alica::BehaviourContext& ctx) override { return std::make_unique<TagBeh>(ctx, _log); }
+
+    private:
+        std::vector<std::string>& _log;
+    };
+    class TagFactory : public DynamicTeamFactory
+    {
+    public:
+        TagFactory(const TeamConfig& team, std::vector<std::string>& log)
+                : DynamicTeamFactory(team)
+                , _log(log)
+        {
+        }
+        alica::AlicaCreators creators() override
+        {
+            alica::AlicaCreators c = DynamicTeamFactory::creators();
+            return alica::AlicaCreators(std::move(c.conditionCreator), std::move(c.utilityCreator), std::move(c.constraintCreator),
+                    std::make_unique<TagCreator>(_log), std::move(c.planCreator), std::move(c.transitionConditionCreator));
+        }
+
+    private:
+        std::vector<std::string>& _log;
+    };
+
+    std::ostringstream yaml;
+    yaml << "{world: {plugin: abort_world}, seed: 1, dt: 0.04, duration: 0.7, "
+         << "engine: {Alica.EngineFrequency: 30}, "
+         << "teams: [{name: Blue, plans: \"" << dir.string() << "\", masterPlan: SyncMaster, players: ["
+         << "{name: striker, id: 1, local: {DefaultRole: Striker}},"
+         << "{name: supporter, id: 2, local: {DefaultRole: Supporter}}]}]}";
+    MatchConfig config = parseMatchConfig(YAML::Load(yaml.str()), dir.string());
+    Match match(config, std::make_unique<AbortWorld>(), [&](const TeamConfig& team) { return std::make_unique<TagFactory>(team, entered); });
+    runMatch(match, 0);
+
+    // Neither agent should have transitioned into Pass/Receive solo.
+    EXPECT_TRUE(entered.empty());
+    fs::remove_all(dir);
+}
+
 } // namespace
 } // namespace alica::sim
