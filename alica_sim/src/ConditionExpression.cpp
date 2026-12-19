@@ -430,6 +430,138 @@ int compareIntUint(int64_t a, uint64_t b)
     return ua < b ? -1 : (ua > b ? 1 : 0);
 }
 
+uint64_t absInt64(int64_t v)
+{
+    if (v >= 0) {
+        return static_cast<uint64_t>(v);
+    }
+    if (v == std::numeric_limits<int64_t>::min()) {
+        return static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+    }
+    return static_cast<uint64_t>(-v);
+}
+
+std::optional<ExprValue> evalSignedIntArith(NodeKind op, int64_t a, int64_t b)
+{
+    int64_t res = 0;
+    if (op == NodeKind::Add && !__builtin_add_overflow(a, b, &res)) {
+        return ExprValue{res};
+    }
+    if (op == NodeKind::Sub && !__builtin_sub_overflow(a, b, &res)) {
+        return ExprValue{res};
+    }
+    if (op == NodeKind::Mul && !__builtin_mul_overflow(a, b, &res)) {
+        return ExprValue{res};
+    }
+    if (op == NodeKind::Mod) {
+        if (b == 0) {
+            return ExprValue{std::monostate{}};
+        }
+        if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+            return ExprValue{int64_t{0}};
+        }
+        return ExprValue{a % b};
+    }
+    return std::nullopt;
+}
+
+std::optional<ExprValue> evalUnsignedIntArith(NodeKind op, uint64_t a, uint64_t b)
+{
+    uint64_t res = 0;
+    if (op == NodeKind::Add && !__builtin_add_overflow(a, b, &res)) {
+        return ExprValue{res};
+    }
+    if (op == NodeKind::Sub) {
+        if (a >= b) {
+            return ExprValue{a - b};
+        }
+        const uint64_t diff = b - a;
+        if (diff <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return ExprValue{-static_cast<int64_t>(diff)};
+        }
+        if (diff == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) {
+            return ExprValue{std::numeric_limits<int64_t>::min()};
+        }
+        return std::nullopt;
+    }
+    if (op == NodeKind::Mul && !__builtin_mul_overflow(a, b, &res)) {
+        return ExprValue{res};
+    }
+    if (op == NodeKind::Mod) {
+        if (b == 0) {
+            return ExprValue{std::monostate{}};
+        }
+        return ExprValue{a % b};
+    }
+    return std::nullopt;
+}
+
+std::optional<ExprValue> evalExactIntArith(NodeKind op, const ExprValue& lhs, const ExprValue& rhs)
+{
+    if (op == NodeKind::Div) {
+        return std::nullopt;
+    }
+    const bool lhsInt = std::holds_alternative<int64_t>(lhs) || std::holds_alternative<uint64_t>(lhs);
+    const bool rhsInt = std::holds_alternative<int64_t>(rhs) || std::holds_alternative<uint64_t>(rhs);
+    if (!lhsInt || !rhsInt) {
+        return std::nullopt;
+    }
+    if (std::holds_alternative<int64_t>(lhs) && std::holds_alternative<int64_t>(rhs)) {
+        return evalSignedIntArith(op, std::get<int64_t>(lhs), std::get<int64_t>(rhs));
+    }
+    if (std::holds_alternative<uint64_t>(lhs) && std::holds_alternative<uint64_t>(rhs)) {
+        return evalUnsignedIntArith(op, std::get<uint64_t>(lhs), std::get<uint64_t>(rhs));
+    }
+
+    // Mixed int64_t and uint64_t: keep exact integer arithmetic whenever representable in int64_t or uint64_t.
+    const bool lhsUnsigned = std::holds_alternative<uint64_t>(lhs);
+    const uint64_t u = lhsUnsigned ? std::get<uint64_t>(lhs) : std::get<uint64_t>(rhs);
+    const int64_t s = lhsUnsigned ? std::get<int64_t>(rhs) : std::get<int64_t>(lhs);
+    if (s >= 0) {
+        const uint64_t us = static_cast<uint64_t>(s);
+        return lhsUnsigned ? evalUnsignedIntArith(op, u, us) : evalUnsignedIntArith(op, us, u);
+    }
+    if (u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        const int64_t iu = static_cast<int64_t>(u);
+        return lhsUnsigned ? evalSignedIntArith(op, iu, s) : evalSignedIntArith(op, s, iu);
+    }
+
+    // Here s < 0 and u > INT64_MAX.
+    const uint64_t absS = absInt64(s);
+    if (op == NodeKind::Add) {
+        // u + s == u - |s| >= 0 because u >= INT64_MAX + 1 >= |s|.
+        return ExprValue{u - absS};
+    }
+    if (op == NodeKind::Sub) {
+        if (lhsUnsigned) {
+            // u - s == u + |s|
+            uint64_t res = 0;
+            if (!__builtin_add_overflow(u, absS, &res)) {
+                return ExprValue{res};
+            }
+            return std::nullopt;
+        }
+        // s - u < -INT64_MAX - 1: cannot fit in int64_t.
+        return std::nullopt;
+    }
+    if (op == NodeKind::Mul) {
+        // |s| >= 1 and u >= INT64_MAX + 1: only fits in int64_t when s == -1 and u == INT64_MAX + 1.
+        if (s == -1 && u == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) {
+            return ExprValue{std::numeric_limits<int64_t>::min()};
+        }
+        return std::nullopt;
+    }
+    if (op == NodeKind::Mod) {
+        if (lhsUnsigned) {
+            // u % s (with s < 0): remainder has sign of positive dividend u.
+            return ExprValue{u % absS};
+        }
+        // s % u (with s < 0, u >= |s|): 0 if u == |s|, else s.
+        return ExprValue{u == absS ? int64_t{0} : s};
+    }
+    return std::nullopt;
+}
+
 ExprValue evalComparison(NodeKind op, const ExprValue& lhs, const ExprValue& rhs)
 {
     if (std::holds_alternative<std::monostate>(lhs) || std::holds_alternative<std::monostate>(rhs)) {
@@ -988,49 +1120,8 @@ ExprValue evalNode(const ConditionExpression::Node& node, const alica::Blackboar
     case NodeKind::Mod: {
         const ExprValue lhs = evalNode(*node.args[0], localBb, rp, globalBb);
         const ExprValue rhs = evalNode(*node.args[1], localBb, rp, globalBb);
-        if (node.kind != NodeKind::Div) {
-            if (std::holds_alternative<int64_t>(lhs) && std::holds_alternative<int64_t>(rhs)) {
-                const int64_t ia = std::get<int64_t>(lhs);
-                const int64_t ib = std::get<int64_t>(rhs);
-                int64_t ires = 0;
-                if (node.kind == NodeKind::Add && !__builtin_add_overflow(ia, ib, &ires)) {
-                    return ires;
-                }
-                if (node.kind == NodeKind::Sub && !__builtin_sub_overflow(ia, ib, &ires)) {
-                    return ires;
-                }
-                if (node.kind == NodeKind::Mul && !__builtin_mul_overflow(ia, ib, &ires)) {
-                    return ires;
-                }
-                if (node.kind == NodeKind::Mod) {
-                    if (ib == 0) {
-                        return std::monostate{};
-                    }
-                    if (ia == std::numeric_limits<int64_t>::min() && ib == -1) {
-                        return int64_t{0};
-                    }
-                    return ia % ib;
-                }
-            } else if (std::holds_alternative<uint64_t>(lhs) && std::holds_alternative<uint64_t>(rhs)) {
-                const uint64_t ua = std::get<uint64_t>(lhs);
-                const uint64_t ub = std::get<uint64_t>(rhs);
-                uint64_t ures = 0;
-                if (node.kind == NodeKind::Add && !__builtin_add_overflow(ua, ub, &ures)) {
-                    return ures;
-                }
-                if (node.kind == NodeKind::Sub && !__builtin_sub_overflow(ua, ub, &ures)) {
-                    return ures;
-                }
-                if (node.kind == NodeKind::Mul && !__builtin_mul_overflow(ua, ub, &ures)) {
-                    return ures;
-                }
-                if (node.kind == NodeKind::Mod) {
-                    if (ub == 0) {
-                        return std::monostate{};
-                    }
-                    return ua % ub;
-                }
-            }
+        if (const auto exact = evalExactIntArith(node.kind, lhs, rhs)) {
+            return *exact;
         }
         const auto a = asDouble(lhs);
         const auto b = asDouble(rhs);

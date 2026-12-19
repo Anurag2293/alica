@@ -241,6 +241,28 @@ roleset:
     assert any(c == "expr-key" and "runtimeCondition cannot read plan-local key 'armed'" in m for c, m in codes)
 
 
+def test_check_rejects_has_in_plan_pre_and_runtime(tmp_path: Path):
+    docs = compile_yaml(
+        tmp_path,
+        """
+task_repository: { tasks: [Play] }
+plans:
+  Sub:
+    pre: "!has('busy')"
+    runtime: "has('armed')"
+    entryPoints: [{ task: Play, state: A }]
+    states: { A: [], success: null }
+    transitions:
+      - A -> success: { expr: "true" }
+roleset:
+  roles: { Player: { priorities: { Play: 1.0 } } }
+""",
+    )
+    codes = [(f.code, f.message) for f in check_docs(docs) if f.severity == "error"]
+    assert any(c == "expr-key" and "preCondition cannot call has()" in m for c, m in codes)
+    assert any(c == "expr-key" and "runtimeCondition cannot call has()" in m for c, m in codes)
+
+
 def test_compile_rejects_conflicting_condition_and_expr(tmp_path: Path):
     with pytest.raises(CompileError):
         compile_yaml(

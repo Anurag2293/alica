@@ -50,6 +50,7 @@ class ParsedExpr:
     local_keys: set
     global_keys: set
     root_type: str  # "bool", "num", "str", "any"
+    uses_has: bool = False
 
 
 def _is_ident_start(ch):
@@ -181,6 +182,7 @@ class _Parser:
         self.local_types = local_types
         self.local_keys = set()
         self.global_keys = set()
+        self.uses_has = False
 
     def peek(self):
         return self.tokens[self.pos]
@@ -200,7 +202,7 @@ class _Parser:
         root_type = self.parse_or(0)
         if self.peek().kind != "END":
             raise ExprError(f"unexpected token '{self.peek().text}' at position {self.peek().pos}")
-        return ParsedExpr(self.local_keys, self.global_keys, root_type)
+        return ParsedExpr(self.local_keys, self.global_keys, root_type, self.uses_has)
 
     def _expect_type(self, actual, expected, what, pos):
         if actual != "any" and actual != expected:
@@ -345,6 +347,8 @@ class _Parser:
             raise ExprError(f"function '{ident.text}' expects {arity} argument(s), got {len(args)} at position {ident.pos}")
         for (arg_pos, actual), expected in zip(args, arg_types):
             self._expect_type(actual, expected, f"argument to '{ident.text}'", arg_pos)
+        if ident.text == "has":
+            self.uses_has = True
         return ret_type
 
 

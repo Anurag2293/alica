@@ -235,6 +235,8 @@ class Checker:
         if not allow_local:
             for key in sorted(parsed.local_keys):
                 self.error("expr-key", doc, where, f"{owner_label} cannot read plan-local key '{key}'; use global.{key}")
+            if parsed.uses_has:
+                self.error("expr-key", doc, where, f"{owner_label} cannot call has(); use has_global()")
         elif bb_entries is not None:
             for key in sorted(parsed.local_keys):
                 if key not in bb_entries:

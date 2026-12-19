@@ -55,6 +55,8 @@ TEST(ConditionExpressionTest, ExactIntegerAndMixedComparisons)
         alica::LockedBlackboardRW w(bb);
         w.set("big_a", int64_t{9007199254740993LL});
         w.set("big_b", int64_t{9007199254740992LL});
+        w.set("big_u", uint64_t{9007199254740993ULL});
+        w.set("max_u", std::numeric_limits<uint64_t>::max());
         w.set("neg", int64_t{-1});
         w.set("zero_u", uint64_t{0});
         w.set("min_i64", std::numeric_limits<int64_t>::min());
@@ -67,6 +69,12 @@ TEST(ConditionExpressionTest, ExactIntegerAndMixedComparisons)
     EXPECT_TRUE(ConditionExpression::parse("big_a != big_b").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("big_a + 1 > big_a").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("big_a - 1 == big_b").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("big_u + 1 > big_u").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("1 + big_u > big_u").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("big_u % 2 == 1").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("big_u - 1 == big_b").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("max_u + neg < max_u").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("max_u % -2 == 1").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("neg < zero_u").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("zero_u > neg").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("min_i64 == -9223372036854775808").evaluate(&bb, nullptr, nullptr));
@@ -590,6 +598,44 @@ TEST(ConditionExpressionTest, RuntimeAbortTriggersAnyChildFailureAndDefaultCondi
     runMatch(match, 0);
 
     EXPECT_EQ(entered, (std::vector<std::string>{"InSub", "Recovered"}));
+    fs::remove_all(dir);
+}
+
+TEST(ConditionExpressionTest, LegacyDefaultConditionWithConditionStringUsesBuiltinCallback)
+{
+    const fs::path dir = fs::temp_directory_path() / "alica_sim_legacy_default_cond";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    writeTextFile(dir / "TaskRepository.tsk",
+            R"json({"comment": "", "id": 100, "name": "TaskRepository", "tasks": [{"comment": "", "id": 101, "name": "Play", "taskRepository": 100}]})json");
+    writeTextFile(dir / "RoleSet.rst",
+            R"json({"comment": "", "defaultPriority": 0.5, "defaultRoleSet": true, "id": 200, "name": "RoleSet", "roles": [{"characteristics": [], "comment": "", "id": 201, "name": "Player", "roleSet": 200, "taskPriorities": {"TaskRepository.tsk#101": 0.9}}]})json");
+    writeTextFile(dir / "ConditionRepository.cnd", R"json({
+      "comment": "", "id": 300, "name": "ConditionRepository",
+      "conditions": [{"blackboard": [], "comment": "", "conditionRepository": 300, "conditionString": "false", "id": 301, "libraryName": "", "name": "DefaultCondition"}]
+    })json");
+    writeTextFile(dir / "LegacyMaster.pml", R"json({
+      "blackboard": [], "comment": "",
+      "entryPoints": [{"comment": "", "id": 401, "isDynamic": false, "maxCardinality": 2147483647, "minCardinality": 0, "name": "", "plan": 400, "positionWeb": {"x": 0, "y": 0}, "state": 402, "successRequired": false, "task": "TaskRepository.tsk#101"}],
+      "frequency": 0, "id": 400, "implementationName": "", "inheritBlackboard": false, "isInterface": false, "libraryName": "", "masterPlan": true, "name": "LegacyMaster",
+      "preCondition": null, "runtimeCondition": null,
+      "states": [
+        {"comment": "", "confAbstractPlanWrappers": [], "entryPoint": 401, "id": 402, "inTransitions": [], "name": "A", "outTransitions": [404], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []},
+        {"comment": "", "confAbstractPlanWrappers": [], "entryPoint": null, "id": 403, "inTransitions": [404], "name": "B", "outTransitions": [], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []}
+      ],
+      "synchronisations": [],
+      "transitions": [{"comment": "", "condition": "ConditionRepository.cnd#301", "id": 404, "inState": 402, "keyMapping": {"input": [], "output": []}, "name": "", "outState": 403, "pointsWeb": [], "preCondition": {"comment": "", "conditionString": "", "enabled": true, "id": 405, "name": "", "quantifiers": [], "variables": []}, "synchronisation": null}],
+      "utilityThreshold": 0.1, "variables": []
+    })json");
+
+    std::ostringstream yaml;
+    yaml << "{world: {plugin: expr_world}, seed: 1, dt: 0.01, duration: 0.2, "
+         << "teams: [{name: Blue, plans: \"" << dir.string() << "\", masterPlan: LegacyMaster, "
+         << "players: [{name: p1, id: 1, local: {DefaultRole: Player}}]}]}";
+    MatchConfig config = parseMatchConfig(YAML::Load(yaml.str()), dir.string());
+    Match match(config, std::make_unique<ExprWorld>(), [](const TeamConfig& team) { return std::make_unique<DynamicTeamFactory>(team); });
+    EXPECT_NO_THROW(runMatch(match, 0));
     fs::remove_all(dir);
 }
 
