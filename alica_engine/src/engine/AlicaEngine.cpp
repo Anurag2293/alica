@@ -131,7 +131,8 @@ void AlicaEngine::initTransitionConditions(ITransitionConditionCreator* creator)
     for (const Transition* transition : _planRepository.getTransitions()) {
         TransitionCondition* transitionCondition = transition->getTransitionCondition();
 
-        if (_defaultTransitionConditionCreator.isDefaultTransitionCondition(transitionCondition->getName())) {
+        if (transitionCondition->getConditionString().empty() &&
+                _defaultTransitionConditionCreator.isDefaultTransitionCondition(transitionCondition->getName())) {
             transitionCondition->setEvalCallback(_defaultTransitionConditionCreator.createConditions(transitionCondition->getName()));
         } else {
             TransitionConditionContext ctx{transitionCondition->getName(), transitionCondition->getLibraryName(), transitionCondition->getId(),

@@ -69,7 +69,7 @@ plans:
   Attack:
     blackboard: { scored: bool }
     pre: "global.ball_x > 0"
-    runtime: { expr: "global.ball_x > -1 && !scored" }
+    runtime: { expr: "global.ball_x > -1" }
     entryPoints:
       - { task: Sub, state: Go }
     states:
@@ -157,7 +157,88 @@ roleset:
     assert any(c == "expr-key" and "unknown_key" in m for c, m in codes)
     assert any(c == "expr-type" and "NonBool" in m for c, m in codes)
     assert any(c == "expr-key" and "preCondition cannot read plan-local key 'x'" in m for c, m in codes)
-    assert any(c == "expr-key" and "missing_local" in m for c, m in codes)
+    assert any(c == "expr-key" and "runtimeCondition cannot read plan-local key 'missing_local'" in m for c, m in codes)
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        # Master plan preCondition is never evaluated by RuleBook::initialisationRule.
+        """
+task_repository: { tasks: [Play] }
+plans:
+  Match:
+    master: true
+    pre: "global.ball_x > 0"
+    entryPoints: [{ task: Play, state: A }]
+    states: { A: [] }
+""",
+        # Transition preCondition is ignored by RuleBook::transitionRule.
+        """
+task_repository: { tasks: [Play] }
+plans:
+  Match:
+    master: true
+    entryPoints: [{ task: Play, state: A }]
+    states: { A: [], B: [] }
+    transitions:
+      - A -> B: { expr: "true", pre: "false" }
+""",
+        # Behaviour conditions are not attached by ExpressionHandler.
+        """
+behaviours:
+  Kick:
+    pre: "global.ball_x > 0"
+""",
+        # Terminal postConditions are not attached by ExpressionHandler.
+        """
+task_repository: { tasks: [Play] }
+plans:
+  Sub:
+    entryPoints: [{ task: Play, state: A }]
+    states:
+      A: []
+      Done: { terminal: success, post: "true" }
+    transitions:
+      - A -> Done: { expr: "true" }
+""",
+        # Variables / quantifiers are not supported on expression conditions.
+        """
+task_repository: { tasks: [Play] }
+plans:
+  Sub:
+    runtime: { expr: "true", quantifiers: [{ scope: plan, sorts: ["x"] }] }
+    entryPoints: [{ task: Play, state: A }]
+    states: { A: [], success: null }
+    transitions:
+      - A -> success: { expr: "true" }
+""",
+    ],
+)
+def test_compile_rejects_unsupported_expression_placements(tmp_path: Path, yaml_text: str):
+    with pytest.raises(CompileError):
+        compile_yaml(tmp_path, yaml_text)
+
+
+def test_check_rejects_plan_local_key_in_runtime(tmp_path: Path):
+    docs = compile_yaml(
+        tmp_path,
+        """
+task_repository: { tasks: [Play] }
+plans:
+  Sub:
+    blackboard: { armed: { type: bool, default: "true" } }
+    runtime: "armed"
+    entryPoints: [{ task: Play, state: A }]
+    states: { A: [], success: null }
+    transitions:
+      - A -> success: { expr: "true" }
+roleset:
+  roles: { Player: { priorities: { Play: 1.0 } } }
+""",
+    )
+    codes = [(f.code, f.message) for f in check_docs(docs) if f.severity == "error"]
+    assert any(c == "expr-key" and "runtimeCondition cannot read plan-local key 'armed'" in m for c, m in codes)
 
 
 def test_compile_rejects_conflicting_condition_and_expr(tmp_path: Path):
@@ -180,22 +261,31 @@ def test_engine_loads_expression_plan(tmp_path: Path, loader):
     (src / "team.alica.yaml").write_text(
         """
 task_repository:
-  tasks: [Play]
+  tasks: [Play, Sub]
 plans:
+  SubPlan:
+    pre: "global.ball_x >= -100"
+    runtime: "global.ball_x >= -100"
+    entryPoints:
+      - { task: Sub, state: S }
+    states:
+      S: []
+      success: null
+    transitions:
+      - S -> success: { expr: "state_time() >= 0.1" }
   Match:
     master: true
-    pre: "global.ball_x >= -100"
     entryPoints:
       - { task: Play, state: A }
     states:
-      A: []
+      A: [SubPlan]
       B: []
     transitions:
-      - A -> B: { expr: "global.ball_x > 0 && state_time() >= 0.1" }
+      - A -> B: { expr: "global.ball_x > 0 && any_child_success()" }
 roleset:
   roles:
     Player:
-      priorities: { Play: 1.0 }
+      priorities: { Play: 1.0, Sub: 1.0 }
 """
     )
     out = tmp_path / "out"

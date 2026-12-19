@@ -81,11 +81,7 @@ public:
 
     bool evaluate(std::shared_ptr<alica::RunningPlan> rp, const alica::Blackboard* globalBlackboard) override
     {
-        const alica::Blackboard* localBb = nullptr;
-        if (rp && !rp->isBehaviour() && rp->getBasicPlan()) {
-            localBb = rp->getBasicPlan()->getBlackboard().get();
-        }
-        return _expr.evaluate(localBb, rp.get(), globalBlackboard);
+        return _expr.evaluate(nullptr, rp.get(), globalBlackboard);
     }
 
 private:
@@ -227,6 +223,9 @@ public:
 
     std::shared_ptr<alica::BasicConstraint> createConstraint(int64_t constraintConfId, alica::ConstraintContext& context) override
     {
+        if (context.libraryName == kExpressionLibrary) {
+            throw ExpressionError("expression conditions do not support variables or quantifiers");
+        }
         if (!_dynamic) {
             ScopedLibraryPath scope(_libraryPath);
             _dynamic = std::make_unique<alica::DynamicConstraintCreator>();

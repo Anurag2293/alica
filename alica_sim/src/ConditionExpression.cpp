@@ -601,7 +601,7 @@ bool isChildFailure(const alica::RunningPlan* child)
     if (child->isBehaviour()) {
         return child->getStatus() == alica::PlanStatus::Failed;
     }
-    return child->getActiveState() != nullptr && child->getActiveState()->isFailureState();
+    return child->getStatus() == alica::PlanStatus::Failed || (child->getActiveState() != nullptr && child->getActiveState()->isFailureState());
 }
 
 std::string childPlanName(const alica::RunningPlan* child)
@@ -951,6 +951,13 @@ ExprValue evalNode(const ConditionExpression::Node& node, const alica::Blackboar
             if (const auto* rb = std::get_if<bool>(&rhs)) {
                 return *rb;
             }
+            return std::monostate{};
+        }
+        if (std::holds_alternative<std::monostate>(lhs)) {
+            const ExprValue rhs = evalNode(*node.args[1], localBb, rp, globalBb);
+            if (const auto* rb = std::get_if<bool>(&rhs); rb && !(*rb)) {
+                return false;
+            }
         }
         return std::monostate{};
     }
@@ -964,6 +971,13 @@ ExprValue evalNode(const ConditionExpression::Node& node, const alica::Blackboar
             if (const auto* rb = std::get_if<bool>(&rhs)) {
                 return *rb;
             }
+            return std::monostate{};
+        }
+        if (std::holds_alternative<std::monostate>(lhs)) {
+            const ExprValue rhs = evalNode(*node.args[1], localBb, rp, globalBb);
+            if (const auto* rb = std::get_if<bool>(&rhs); rb && *rb) {
+                return true;
+            }
         }
         return std::monostate{};
     }
@@ -972,8 +986,54 @@ ExprValue evalNode(const ConditionExpression::Node& node, const alica::Blackboar
     case NodeKind::Mul:
     case NodeKind::Div:
     case NodeKind::Mod: {
-        const auto a = asDouble(evalNode(*node.args[0], localBb, rp, globalBb));
-        const auto b = asDouble(evalNode(*node.args[1], localBb, rp, globalBb));
+        const ExprValue lhs = evalNode(*node.args[0], localBb, rp, globalBb);
+        const ExprValue rhs = evalNode(*node.args[1], localBb, rp, globalBb);
+        if (node.kind != NodeKind::Div) {
+            if (std::holds_alternative<int64_t>(lhs) && std::holds_alternative<int64_t>(rhs)) {
+                const int64_t ia = std::get<int64_t>(lhs);
+                const int64_t ib = std::get<int64_t>(rhs);
+                int64_t ires = 0;
+                if (node.kind == NodeKind::Add && !__builtin_add_overflow(ia, ib, &ires)) {
+                    return ires;
+                }
+                if (node.kind == NodeKind::Sub && !__builtin_sub_overflow(ia, ib, &ires)) {
+                    return ires;
+                }
+                if (node.kind == NodeKind::Mul && !__builtin_mul_overflow(ia, ib, &ires)) {
+                    return ires;
+                }
+                if (node.kind == NodeKind::Mod) {
+                    if (ib == 0) {
+                        return std::monostate{};
+                    }
+                    if (ia == std::numeric_limits<int64_t>::min() && ib == -1) {
+                        return int64_t{0};
+                    }
+                    return ia % ib;
+                }
+            } else if (std::holds_alternative<uint64_t>(lhs) && std::holds_alternative<uint64_t>(rhs)) {
+                const uint64_t ua = std::get<uint64_t>(lhs);
+                const uint64_t ub = std::get<uint64_t>(rhs);
+                uint64_t ures = 0;
+                if (node.kind == NodeKind::Add && !__builtin_add_overflow(ua, ub, &ures)) {
+                    return ures;
+                }
+                if (node.kind == NodeKind::Sub && !__builtin_sub_overflow(ua, ub, &ures)) {
+                    return ures;
+                }
+                if (node.kind == NodeKind::Mul && !__builtin_mul_overflow(ua, ub, &ures)) {
+                    return ures;
+                }
+                if (node.kind == NodeKind::Mod) {
+                    if (ub == 0) {
+                        return std::monostate{};
+                    }
+                    return ua % ub;
+                }
+            }
+        }
+        const auto a = asDouble(lhs);
+        const auto b = asDouble(rhs);
         if (!a || !b) {
             return std::monostate{};
         }

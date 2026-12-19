@@ -65,6 +65,8 @@ TEST(ConditionExpressionTest, ExactIntegerAndMixedComparisons)
     // 2^53 + 1 != 2^53 (would be equal if promoted to double).
     EXPECT_TRUE(ConditionExpression::parse("big_a > big_b").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("big_a != big_b").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("big_a + 1 > big_a").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("big_a - 1 == big_b").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("neg < zero_u").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("zero_u > neg").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("min_i64 == -9223372036854775808").evaluate(&bb, nullptr, nullptr));
@@ -100,9 +102,15 @@ TEST(ConditionExpressionTest, BlackboardScopingAndThreeValuedLogic)
     EXPECT_FALSE(ConditionExpression::parse("!global.missing_flag").evaluate(&localBb, nullptr, &globalBb));
     EXPECT_FALSE(ConditionExpression::parse("opaque == 1").evaluate(&localBb, nullptr, &globalBb));
 
-    // Short-circuiting guards missing keys cleanly.
+    // Short-circuiting and Kleene three-valued logic with missing keys.
     EXPECT_FALSE(ConditionExpression::parse("has_global('missing') && global.missing > 0").evaluate(&localBb, nullptr, &globalBb));
     EXPECT_TRUE(ConditionExpression::parse("!has_global('missing') || global.missing > 0").evaluate(&localBb, nullptr, &globalBb));
+    EXPECT_TRUE(ConditionExpression::parse("global.missing_flag || true").evaluate(&localBb, nullptr, &globalBb));
+    EXPECT_TRUE(ConditionExpression::parse("true || global.missing_flag").evaluate(&localBb, nullptr, &globalBb));
+    EXPECT_FALSE(ConditionExpression::parse("global.missing_flag && false").evaluate(&localBb, nullptr, &globalBb));
+    EXPECT_FALSE(ConditionExpression::parse("false && global.missing_flag").evaluate(&localBb, nullptr, &globalBb));
+    EXPECT_TRUE(std::holds_alternative<bool>(ConditionExpression::parse("global.missing_flag || true").evaluateValue(&localBb, nullptr, &globalBb)));
+    EXPECT_TRUE(std::holds_alternative<bool>(ConditionExpression::parse("global.missing_flag && false").evaluateValue(&localBb, nullptr, &globalBb)));
     EXPECT_TRUE(ConditionExpression::parse("has('threshold') && !has('nope')").evaluate(&localBb, nullptr, &globalBb));
     EXPECT_TRUE(ConditionExpression::parse("has_global('ball_x') && !has_global('nope')").evaluate(&localBb, nullptr, &globalBb));
 }
@@ -153,7 +161,7 @@ TEST(ConditionExpressionTest, RejectsInvalidSyntax)
     EXPECT_THROW(ConditionExpression::parse(std::string(5000, ' ') + "true"), ExpressionError);
 }
 
-class ExprWorld : public World
+class ExprWorld : public World, public BlackboardAwareWorld
 {
 public:
     std::string name() const override { return "expr_world"; }
@@ -461,6 +469,127 @@ TEST(ConditionExpressionTest, InvalidExpressionFailsMatchStart)
     Match match(config, std::make_unique<ExprWorld>(), [](const TeamConfig& team) { return std::make_unique<DynamicTeamFactory>(team); });
     EXPECT_THROW(match.start(), ExpressionError);
 
+    fs::remove_all(dir);
+}
+
+TEST(ConditionExpressionTest, RuntimeAbortTriggersAnyChildFailureAndDefaultConditionExprRuns)
+{
+    const fs::path dir = fs::temp_directory_path() / "alica_sim_expr_abort";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    writeTextFile(dir / "TaskRepository.tsk", R"json({
+      "comment": "", "id": 100, "name": "TaskRepository",
+      "tasks": [
+        {"comment": "", "id": 101, "name": "Play", "taskRepository": 100},
+        {"comment": "", "id": 102, "name": "Sub", "taskRepository": 100}
+      ]
+    })json");
+    writeTextFile(dir / "RoleSet.rst", R"json({
+      "comment": "", "defaultPriority": 0.5, "defaultRoleSet": true, "id": 200, "name": "RoleSet",
+      "roles": [{"characteristics": [], "comment": "", "id": 201, "name": "Player", "roleSet": 200,
+                 "taskPriorities": {"TaskRepository.tsk#101": 0.9, "TaskRepository.tsk#102": 0.9}}]
+    })json");
+    writeTextFile(dir / "ConditionRepository.cnd", R"json({
+      "comment": "", "id": 300, "name": "ConditionRepository",
+      "conditions": [
+        {"blackboard": [], "comment": "", "conditionRepository": 300, "conditionString": "true",
+         "id": 301, "libraryName": "alica_expr", "name": "DefaultCondition"},
+        {"blackboard": [], "comment": "", "conditionRepository": 300, "conditionString": "any_child_failure() && child_failure('AbortSub')",
+         "id": 302, "libraryName": "alica_expr", "name": "SubAborted"}
+      ]
+    })json");
+    writeTextFile(dir / "Mark.beh", R"json({
+      "blackboard": [{"access": "input", "comment": "", "defaultValue": null, "id": 601, "key": "tag", "type": "std::string"}],
+      "comment": "", "deferring": 0, "eventDriven": false, "frequency": 30, "id": 600, "implementationName": "Mark",
+      "inheritBlackboard": false, "isInterface": false, "libraryName": "", "name": "Mark",
+      "postCondition": null, "preCondition": null, "runtimeCondition": null, "variables": []
+    })json");
+    // AbortSub starts while ball_x < 0 (t < 0.5s), then its runtimeCondition turns false at t = 0.5s.
+    writeTextFile(dir / "AbortSub.pml", R"json({
+      "blackboard": [], "comment": "",
+      "entryPoints": [{"comment": "", "id": 501, "isDynamic": false, "maxCardinality": 2147483647, "minCardinality": 0, "name": "", "plan": 500, "positionWeb": {"x": 0, "y": 0}, "state": 502, "successRequired": false, "task": "TaskRepository.tsk#102"}],
+      "frequency": 0, "id": 500, "implementationName": "", "inheritBlackboard": false, "isInterface": false, "libraryName": "", "masterPlan": false, "name": "AbortSub",
+      "preCondition": {"comment": "", "conditionString": "global.ball_x < 0", "enabled": true, "id": 510, "libraryName": "alica_expr", "name": "Pre", "quantifiers": [], "variables": []},
+      "runtimeCondition": {"comment": "", "conditionString": "global.ball_x < 0", "enabled": true, "id": 511, "libraryName": "alica_expr", "name": "Rt", "quantifiers": [], "variables": []},
+      "states": [{"comment": "", "confAbstractPlanWrappers": [{"abstractPlan": "Mark.beh#600", "comment": "", "configuration": null, "id": 520, "keyMapping": {"input": [{"childKey": "tag", "parentKey": null, "value": "InSub"}], "output": []}, "name": ""}], "entryPoint": 501, "id": 502, "inTransitions": [], "name": "Run", "outTransitions": [], "parentPlan": 500, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []}],
+      "synchronisations": [], "transitions": [], "utilityThreshold": 0.1, "variables": []
+    })json");
+    // Master starts in Boot, transitions immediately via DefaultCondition(expr: "true") into RunSub,
+    // and recovers into Recovered when AbortSub's runtime condition fails.
+    writeTextFile(dir / "AbortMaster.pml", R"json({
+      "blackboard": [], "comment": "",
+      "entryPoints": [{"comment": "", "id": 401, "isDynamic": false, "maxCardinality": 2147483647, "minCardinality": 0, "name": "", "plan": 400, "positionWeb": {"x": 0, "y": 0}, "state": 402, "successRequired": false, "task": "TaskRepository.tsk#101"}],
+      "frequency": 0, "id": 400, "implementationName": "", "inheritBlackboard": false, "isInterface": false, "libraryName": "", "masterPlan": true, "name": "AbortMaster",
+      "preCondition": null, "runtimeCondition": null,
+      "states": [
+        {"comment": "", "confAbstractPlanWrappers": [], "entryPoint": 401, "id": 402, "inTransitions": [], "name": "Boot", "outTransitions": [405], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []},
+        {"comment": "", "confAbstractPlanWrappers": [{"abstractPlan": "AbortSub.pml#500", "comment": "", "configuration": null, "id": 420, "keyMapping": {"input": [], "output": []}, "name": ""}], "entryPoint": null, "id": 403, "inTransitions": [405], "name": "RunSub", "outTransitions": [406], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []},
+        {"comment": "", "confAbstractPlanWrappers": [{"abstractPlan": "Mark.beh#600", "comment": "", "configuration": null, "id": 421, "keyMapping": {"input": [{"childKey": "tag", "parentKey": null, "value": "Recovered"}], "output": []}, "name": ""}], "entryPoint": null, "id": 404, "inTransitions": [406], "name": "Recovered", "outTransitions": [], "parentPlan": 400, "positionWeb": {"x": 0, "y": 0}, "type": "State", "variableBindings": []}
+      ],
+      "synchronisations": [],
+      "transitions": [
+        {"comment": "", "condition": "ConditionRepository.cnd#301", "id": 405, "inState": 402, "keyMapping": {"input": [], "output": []}, "name": "", "outState": 403, "pointsWeb": [], "preCondition": {"comment": "", "conditionString": "", "enabled": true, "id": 407, "name": "", "quantifiers": [], "variables": []}, "synchronisation": null},
+        {"comment": "", "condition": "ConditionRepository.cnd#302", "id": 406, "inState": 403, "keyMapping": {"input": [], "output": []}, "name": "", "outState": 404, "pointsWeb": [], "preCondition": {"comment": "", "conditionString": "", "enabled": true, "id": 408, "name": "", "quantifiers": [], "variables": []}, "synchronisation": null}
+      ],
+      "utilityThreshold": 0.1, "variables": []
+    })json");
+
+    std::vector<std::string> entered;
+    class TagBeh : public alica::BasicBehaviour
+    {
+    public:
+        TagBeh(alica::BehaviourContext& ctx, std::vector<std::string>& log)
+                : BasicBehaviour(ctx)
+                , _log(log)
+        {
+        }
+        void initialiseParameters() override { _log.push_back(alica::LockedBlackboardRO(*getBlackboard()).get<std::string>("tag")); }
+
+    private:
+        std::vector<std::string>& _log;
+    };
+    class TagCreator : public alica::IBehaviourCreator
+    {
+    public:
+        explicit TagCreator(std::vector<std::string>& log)
+                : _log(log)
+        {
+        }
+        std::unique_ptr<alica::BasicBehaviour> createBehaviour(int64_t, alica::BehaviourContext& ctx) override { return std::make_unique<TagBeh>(ctx, _log); }
+
+    private:
+        std::vector<std::string>& _log;
+    };
+    class TagFactory : public DynamicTeamFactory
+    {
+    public:
+        TagFactory(const TeamConfig& team, std::vector<std::string>& log)
+                : DynamicTeamFactory(team)
+                , _log(log)
+        {
+        }
+        alica::AlicaCreators creators() override
+        {
+            alica::AlicaCreators c = DynamicTeamFactory::creators();
+            return alica::AlicaCreators(std::move(c.conditionCreator), std::move(c.utilityCreator), std::move(c.constraintCreator),
+                    std::make_unique<TagCreator>(_log), std::move(c.planCreator), std::move(c.transitionConditionCreator));
+        }
+
+    private:
+        std::vector<std::string>& _log;
+    };
+
+    std::ostringstream yaml;
+    yaml << "{world: {plugin: expr_world}, seed: 1, dt: 0.01, duration: 0.8, "
+         << "engine: {Alica.EngineFrequency: 20}, "
+         << "teams: [{name: Blue, plans: \"" << dir.string() << "\", masterPlan: AbortMaster, "
+         << "players: [{name: p1, id: 1, local: {DefaultRole: Player}}]}]}";
+    MatchConfig config = parseMatchConfig(YAML::Load(yaml.str()), dir.string());
+    Match match(config, std::make_unique<ExprWorld>(), [&](const TeamConfig& team) { return std::make_unique<TagFactory>(team, entered); });
+    runMatch(match, 0);
+
+    EXPECT_EQ(entered, (std::vector<std::string>{"InSub", "Recovered"}));
     fs::remove_all(dir);
 }
 

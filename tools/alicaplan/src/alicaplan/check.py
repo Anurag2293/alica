@@ -242,21 +242,23 @@ class Checker:
         if parsed.root_type not in ("bool", "any"):
             self.error("expr-type", doc, where, f"expression in {owner_label} evaluates to {parsed.root_type}, expected bool")
 
-    def check_conditions_of(self, doc, data, owner_bb=None):
-        inherit_bb = bool(data.get("inheritBlackboard"))
+    def check_conditions_of(self, doc, data, owner_bb=None, is_plan=False):
+        is_master = is_plan and bool(data.get("masterPlan"))
         for key in ("preCondition", "runtimeCondition", "postCondition"):
             cond = data.get(key)
             if cond is not None:
+                allow_expr = is_plan and ((key == "preCondition" and not is_master) or key == "runtimeCondition")
                 self.check_condition_object(
                     doc,
                     cond,
                     key,
-                    owner_bb=None if inherit_bb else owner_bb,
+                    owner_bb=None,
                     owner_label=f"{data.get('name')}.{key}",
-                    allow_local=(key != "preCondition"),
+                    allow_local=False,
+                    allow_expr=allow_expr,
                 )
 
-    def check_condition_object(self, doc, cond, where, owner_bb=None, owner_label=None, allow_local=True):
+    def check_condition_object(self, doc, cond, where, owner_bb=None, owner_label=None, allow_local=False, allow_expr=False):
         for var in self.items(doc, cond, "variables", where):
             self.resolve(doc, where, var, {"variable"}, "condition variable")
         for quant in self.items(doc, cond, "quantifiers", where):
@@ -264,7 +266,19 @@ class Checker:
                 scope = quant.get("scope")
                 self.resolve(doc, where, scope, {"plan", "entrypoint", "state", "terminalstate"}, "quantifier scope")
         if cond.get("libraryName") == EXPR_LIBRARY:
-            self.check_expression(doc, where, cond.get("conditionString"), owner_bb, owner_label or where, allow_local=allow_local)
+            label = owner_label or where
+            if not allow_expr:
+                self.error(
+                    "expr-unsupported",
+                    doc,
+                    where,
+                    f"{label} uses {EXPR_LIBRARY}, which is only supported on non-master plan pre/runtime conditions and transition conditions",
+                )
+                return
+            if cond.get("variables") or cond.get("quantifiers"):
+                self.error("expr-unsupported", doc, where, f"{label} uses {EXPR_LIBRARY} and cannot declare variables or quantifiers")
+                return
+            self.check_expression(doc, where, cond.get("conditionString"), owner_bb, label, allow_local=allow_local)
 
     def check_bindings(self, doc, holder, where):
         for binding in self.items(doc, holder, "variableBindings", where):
@@ -451,7 +465,7 @@ class Checker:
         plan_id = plan.get("id")
         is_master = bool(plan.get("masterPlan"))
         plan_bb = self.blackboard(doc, plan, "")
-        self.check_conditions_of(doc, plan, owner_bb=plan_bb)
+        self.check_conditions_of(doc, plan, owner_bb=plan_bb, is_plan=True)
 
         local = {}
         for kind in ("entryPoints", "states", "transitions", "synchronisations"):

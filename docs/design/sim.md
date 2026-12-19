@@ -140,13 +140,18 @@ public:
     virtual std::string rulesVersion() const = 0;
     virtual void configure(const YAML::Node& params, uint64_t seed) = 0;
     virtual std::any addAgent(const AgentSpec&) = 0;    // the agent's I/O handle
-    virtual void attachBlackboard(int64_t agentId, alica::Blackboard& globalBb) {}  // optional perception keys
     virtual void sense(AlicaTime now) = 0;               // write every agent's perception
     virtual void step(AlicaTime now, AlicaTime dt) = 0;  // apply commands, advance the world
     virtual bool finished() const = 0;
     virtual void writeHeader(JsonWriter&) const = 0;     // static description for the viewer
     virtual void writeFrame(JsonWriter&) const = 0;      // the state at the current time
     virtual void writeResult(JsonWriter&) const = 0;     // final result (score, winner)
+};
+
+class BlackboardAwareWorld {  // optional extension interface, discovered via dynamic_cast
+public:
+    virtual ~BlackboardAwareWorld() = default;
+    virtual void attachBlackboard(int64_t agentId, alica::Blackboard& globalBb) = 0;
 };
 
 extern "C" alica::sim::World* alica_sim_create_world();  // exported by a plugin library

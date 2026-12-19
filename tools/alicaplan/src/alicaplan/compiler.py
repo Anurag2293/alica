@@ -319,7 +319,7 @@ class Compiler:
                     outputs.append({"childKey": child, "parentKey": parent})
         return {"input": inputs, "output": outputs}
 
-    def condition_object(self, spec, where, qualified, scopes=None):
+    def condition_object(self, spec, where, qualified, scopes=None, allow_expr=False):
         if spec is None:
             return None
         if isinstance(spec, str):
@@ -330,6 +330,13 @@ class Compiler:
             self.err(where, "cannot specify both 'expr' and 'conditionString'")
             return None
         data = {key: spec.get(key, default) for key, default in COND_DEFAULTS.items()}
+        is_expr = "expr" in spec or spec.get("library") == EXPR_LIBRARY
+        if is_expr and not allow_expr:
+            self.err(where, "expression conditions are only supported on non-master plan pre/runtime conditions and transition conditions")
+            return None
+        if is_expr and (data["variables"] or data["quantifiers"]):
+            self.err(where, "expression conditions do not support variables or quantifiers")
+            return None
         if "expr" in spec:
             expr = spec["expr"]
             if not isinstance(expr, str) or not expr.strip():
@@ -856,8 +863,8 @@ class Compiler:
             "libraryName": el.library,
             "masterPlan": get("master"),
             "name": el.name,
-            "preCondition": self.condition_object(spec.get("pre"), el.where + ".pre", q + "/pre", scopes),
-            "runtimeCondition": self.condition_object(spec.get("runtime"), el.where + ".runtime", q + "/runtime", scopes),
+            "preCondition": self.condition_object(spec.get("pre"), el.where + ".pre", q + "/pre", scopes, allow_expr=not get("master")),
+            "runtimeCondition": self.condition_object(spec.get("runtime"), el.where + ".runtime", q + "/runtime", scopes, allow_expr=True),
             "states": states,
             "synchronisations": syncs,
             "transitions": transitions,
