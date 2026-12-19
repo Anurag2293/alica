@@ -658,6 +658,97 @@ describe("MatchViewer", () => {
     }
   });
 
+  it("does not freeze when reaching the streaming frontier and appending new frames in the same React batch", () => {
+    const callbacks = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextId++;
+        callbacks.set(id, cb);
+        return id;
+      });
+    const cancelSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        callbacks.delete(id);
+      });
+
+    const flushRaf = (now: number) => {
+      const pending = Array.from(callbacks.entries());
+      callbacks.clear();
+      for (const [, cb] of pending) {
+        cb(now);
+      }
+    };
+
+    try {
+      const builder = new ReplayBuilder();
+      builder.pushLine(
+        JSON.stringify({
+          format: "alica-sim-replay",
+          version: 1,
+          match: {
+            world: { plugin: "demo_world" },
+            seed: 5,
+            dt: 0.1,
+            duration: 2.0,
+            recordEvery: 1,
+            teams: [{ name: "Blue", players: [{ name: "b1", id: 1 }] }],
+          },
+          provenance: {
+            alicaSim: { version: "0.1.0", build: "abc" },
+            teams: { Blue: { plans: "aaaa", libraries: {} } },
+          },
+          world: { name: "demo", rulesVersion: "0.1.0" },
+        })
+      );
+      builder.pushLine(JSON.stringify({ t: 0, tick: 0 }));
+      builder.pushLine(JSON.stringify({ t: 0.1, tick: 1 }));
+
+      const { rerender } = render(
+        <MatchViewer
+          replay={builder.snapshot()!}
+          autoPlay
+          streaming
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+
+      // Prime lastRafNowRef.
+      act(() => flushRaf(1000));
+
+      // Reach the t=0.1 frontier AND append t=0.5 in the same act() batch.
+      act(() => {
+        flushRaf(1100);
+        builder.pushLine(JSON.stringify({ t: 0.5, tick: 5 }));
+        rerender(
+          <MatchViewer
+            replay={builder.snapshot()!}
+            autoPlay
+            streaming
+            renderStage={({ controls }) => (
+              <span data-testid="time">{controls.time.toFixed(3)}</span>
+            )}
+          />
+        );
+      });
+
+      // rAF must still be scheduled and subsequent frames must advance past 0.100.
+      expect(callbacks.size).toBeGreaterThan(0);
+      act(() => flushRaf(1150));
+      act(() => flushRaf(1200));
+      expect(Number(screen.getByTestId("time").textContent)).toBeGreaterThan(
+        0.1
+      );
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
   it("supports looping and Play-to-restart on finished replays without a result trailer", () => {
     const callbacks = new Map<number, FrameRequestCallback>();
     let nextId = 1;

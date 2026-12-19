@@ -262,9 +262,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     effectivePinned !== null
       ? effectivePinned >= frames.length - 1
       : effectiveTime >= endTime;
-  const waitingAtFrontier =
-    streaming && playing && canPlay && isAtFinalFrameNow;
-  const shouldTick = playing && canPlay && !waitingAtFrontier;
+  const shouldTick = playing && canPlay;
 
   useEffect(() => {
     const changed = isReplayReset(
@@ -357,11 +355,12 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       }
       if (stepped.playing) {
         rafId = requestAnimationFrame(tick);
+      } else if (curStreaming) {
+        lastRafNowRef.current = null;
+        rafId = requestAnimationFrame(tick);
       } else {
         lastRafNowRef.current = null;
-        if (!curStreaming) {
-          setPlaying(false);
-        }
+        setPlaying(false);
       }
     };
 
