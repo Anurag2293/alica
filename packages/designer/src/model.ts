@@ -1,4 +1,23 @@
-import { parse, stringify } from "yaml";
+import {
+  Document,
+  Pair,
+  Scalar,
+  YAMLMap,
+  YAMLSeq,
+  isMap,
+  isNode,
+  isPair,
+  isScalar,
+  isSeq,
+  parseDocument,
+} from "yaml";
+
+export const ALICA_INT_MAX = 2147483647;
+export const DEFAULT_SYNC_TIMEOUT = 10000;
+export const DEFAULT_TALK_TIMEOUT = 30;
+export const DEFAULT_BEHAVIOUR_FREQUENCY = 30;
+
+export const TERMINAL_KEY_RE = /^(success|failure)(?:\.([2-9]|[1-9][0-9]+))?$/;
 
 export type BlackboardAccess = "input" | "output" | "protected";
 
@@ -43,6 +62,8 @@ export interface PlaceholderDef {
 }
 
 export interface EntryPointDef {
+  /** Occurrence-qualified key matching alicaplan's ep_keys (e.g. "Attack", "Attack #2"). */
+  key: string;
   task: string;
   state: string;
   min: number;
@@ -51,7 +72,7 @@ export interface EntryPointDef {
 }
 
 export interface ChildWrapperDef {
-  /** Reference to a plan, behaviour, plantype, or placeholder name. */
+  /** Raw reference as authored (may be qualified like "Shoot.pml#1234"). */
   ref: string;
   in: Record<string, KeyMappingValue>;
   out: Record<string, string>;
@@ -68,6 +89,8 @@ export interface StateDef {
 
 export interface TransitionDef {
   id: string;
+  /** Occurrence-qualified label matching alicaplan's trans_keys (e.g. "A -> B", "A -> B #2"). */
+  key: string;
   from: string;
   to: string;
   condition?: string;
@@ -79,6 +102,9 @@ export interface TransitionDef {
 
 export interface SynchronisationDef {
   name: string;
+  /** Resolved transition IDs belonging to this synchronisation. */
+  transitionIds: string[];
+  /** Occurrence-qualified transition labels (kept in sync with transitionIds). */
   transitions: string[];
   syncTimeout: number;
   talkTimeout: number;
@@ -120,8 +146,12 @@ export interface PlanLayout {
 }
 
 export interface AlicaProject {
+  /** Preserved original YAML text backing lossless CST/AST edits. */
+  sourceYaml: string;
   library?: string;
+  taskRepositoryName: string;
   tasks: string[];
+  conditionRepositoryName: string;
   conditions: Record<string, ConditionDef>;
   behaviours: Record<string, BehaviourDef>;
   plans: Record<string, PlanDef>;
@@ -163,108 +193,64 @@ export interface UsageIndex {
   usedIn: Record<string, string[]>;
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
+export interface ParsedElementRef {
+  raw: string;
+  /** Bare element name without extension or #id (e.g. "Shoot" for "Shoot.pml#123"). */
+  baseName: string;
+  /** Optional explicit extension including dot (e.g. ".pml"). */
+  ext: string | null;
+  /** Optional explicit #id suffix including hash (e.g. "#9007199254740993"). */
+  idSuffix: string | null;
 }
 
-function parseBlackboard(raw: unknown): Record<string, BlackboardKeyDef> {
-  if (!isRecord(raw)) return {};
-  const out: Record<string, BlackboardKeyDef> = {};
-  for (const [name, spec] of Object.entries(raw)) {
-    if (typeof spec === "string") {
-      out[name] = { name, type: spec };
-    } else if (isRecord(spec)) {
-      const access =
-        spec.access === "input" ||
-        spec.access === "output" ||
-        spec.access === "protected"
-          ? spec.access
-          : undefined;
-      out[name] = {
-        name,
-        type: typeof spec.type === "string" ? spec.type : "double",
-        ...(access ? { access } : {}),
-        ...(spec.default !== undefined
-          ? { default: String(spec.default) }
-          : {}),
-      };
-    }
-  }
-  return out;
+// ---------------------------------------------------------------------------
+// Prototype-safe record helpers (safe for __proto__, constructor, toString)
+// ---------------------------------------------------------------------------
+
+export function dict<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
 }
 
-function parseInMapping(raw: unknown): Record<string, KeyMappingValue> {
-  if (!isRecord(raw)) return {};
-  const out: Record<string, KeyMappingValue> = {};
-  for (const [childKey, rhs] of Object.entries(raw)) {
-    if (typeof rhs === "string") {
-      out[childKey] = { kind: "key", key: rhs };
-    } else if (isRecord(rhs) && "value" in rhs) {
-      const val = rhs.value;
-      out[childKey] = {
-        kind: "value",
-        value:
-          typeof val === "string" ||
-          typeof val === "number" ||
-          typeof val === "boolean"
-            ? val
-            : String(val),
-      };
-    } else if (typeof rhs === "number" || typeof rhs === "boolean") {
-      out[childKey] = { kind: "value", value: rhs };
-    }
-  }
-  return out;
+export function ownHas(
+  obj: Record<string, unknown> | undefined | null,
+  key: string
+): boolean {
+  return (
+    obj !== null &&
+    obj !== undefined &&
+    Object.prototype.hasOwnProperty.call(obj, key)
+  );
 }
 
-function parseOutMapping(raw: unknown): Record<string, string> {
-  if (!isRecord(raw)) return {};
-  const out: Record<string, string> = {};
-  for (const [parentKey, childKey] of Object.entries(raw)) {
-    if (typeof childKey === "string") {
-      out[parentKey] = childKey;
-    }
-  }
-  return out;
+export function ownGet<T>(
+  obj: Record<string, T> | undefined | null,
+  key: string
+): T | undefined {
+  return ownHas(obj, key) ? obj![key] : undefined;
 }
 
-function parseChildList(raw: unknown): ChildWrapperDef[] {
-  if (!Array.isArray(raw)) return [];
-  const out: ChildWrapperDef[] = [];
-  for (const item of raw) {
-    if (typeof item === "string") {
-      out.push({ ref: item, in: {}, out: {} });
-    } else if (isRecord(item)) {
-      const entries = Object.entries(item);
-      if (entries.length === 1) {
-        const [ref, opts] = entries[0]!;
-        const optRec = isRecord(opts) ? opts : {};
-        out.push({
-          ref,
-          in: parseInMapping(optRec.in),
-          out: parseOutMapping(optRec.out),
-        });
-      }
-    }
-  }
-  return out;
+export function ownSet<T>(obj: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
-function parsePlanConditionRef(raw: unknown): PlanConditionRef | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw === "string") {
-    return { expr: raw };
+export function ownDelete(obj: Record<string, unknown>, key: string): void {
+  if (ownHas(obj, key)) {
+    delete obj[key];
   }
-  if (isRecord(raw)) {
-    return {
-      ...(typeof raw.condition === "string"
-        ? { condition: raw.condition }
-        : {}),
-      ...(typeof raw.expr === "string" ? { expr: raw.expr } : {}),
-      ...(typeof raw.library === "string" ? { library: raw.library } : {}),
-    };
-  }
-  return undefined;
+}
+
+export function dupKeys(keys: string[], sep: string): string[] {
+  const counts = new Map<string, number>();
+  return keys.map((key) => {
+    const next = (counts.get(key) ?? 0) + 1;
+    counts.set(key, next);
+    return next === 1 ? key : `${key}${sep}${next}`;
+  });
 }
 
 export function transitionLabel(
@@ -273,537 +259,1021 @@ export function transitionLabel(
   return `${tr.from} -> ${tr.to}`;
 }
 
-export function parseAlicaYaml(yamlText: string): {
+const KNOWN_ELEMENT_EXTS = [".pml", ".beh", ".pty", ".plh"] as const;
+
+export function parseElementRef(raw: string): ParsedElementRef {
+  const hashIdx = raw.indexOf("#");
+  const beforeHash = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
+  const idSuffix = hashIdx === -1 ? null : raw.slice(hashIdx);
+  for (const ext of KNOWN_ELEMENT_EXTS) {
+    if (beforeHash.endsWith(ext)) {
+      return {
+        raw,
+        baseName: beforeHash.slice(0, -ext.length),
+        ext,
+        idSuffix,
+      };
+    }
+  }
+  return { raw, baseName: beforeHash, ext: null, idSuffix };
+}
+
+export function rewriteElementRef(raw: string, newBaseName: string): string {
+  const parsed = parseElementRef(raw);
+  return `${newBaseName}${parsed.ext ?? ""}${parsed.idSuffix ?? ""}`;
+}
+
+export function parseNestedRef(raw: string): {
+  repoPrefix: string | null;
+  name: string;
+  idSuffix: string | null;
+} {
+  const hashIdx = raw.indexOf("#");
+  const beforeHash = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
+  const idSuffix = hashIdx === -1 ? null : raw.slice(hashIdx);
+  const dotIdx = beforeHash.indexOf(".");
+  if (dotIdx !== -1) {
+    return {
+      repoPrefix: beforeHash.slice(0, dotIdx),
+      name: beforeHash.slice(dotIdx + 1),
+      idSuffix,
+    };
+  }
+  return { repoPrefix: null, name: beforeHash, idSuffix };
+}
+
+export function rewriteNestedRef(raw: string, newName: string): string {
+  const parsed = parseNestedRef(raw);
+  const prefix = parsed.repoPrefix ? `${parsed.repoPrefix}.` : "";
+  return `${prefix}${newName}${parsed.idSuffix ?? ""}`;
+}
+
+// ---------------------------------------------------------------------------
+// YAML CST/AST helpers (preserve 64-bit ints, comments, unknown keys)
+// ---------------------------------------------------------------------------
+
+export function parseYamlDocStrict(text: string): {
+  doc: Document | null;
+  error: string | null;
+} {
+  const doc = parseDocument(text, { intAsBigInt: true, uniqueKeys: true });
+  if (doc.errors.length > 0) {
+    return { doc: null, error: doc.errors.map((e) => e.message).join("; ") };
+  }
+  return { doc, error: null };
+}
+
+export function scalarString(node: unknown): string | undefined {
+  if (isScalar(node)) {
+    const v = node.value;
+    if (typeof v === "string") return v;
+    if (
+      typeof v === "number" ||
+      typeof v === "bigint" ||
+      typeof v === "boolean"
+    ) {
+      return String(v);
+    }
+    return undefined;
+  }
+  if (typeof node === "string") return node;
+  if (
+    typeof node === "number" ||
+    typeof node === "bigint" ||
+    typeof node === "boolean"
+  ) {
+    return String(node);
+  }
+  return undefined;
+}
+
+export function scalarNumber(node: unknown): number | undefined {
+  if (isScalar(node)) {
+    const v = node.value;
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "bigint") return Number(v);
+    return undefined;
+  }
+  if (typeof node === "number" && Number.isFinite(node)) return node;
+  return undefined;
+}
+
+export function scalarBoolean(node: unknown): boolean | undefined {
+  if (isScalar(node) && typeof node.value === "boolean") return node.value;
+  if (typeof node === "boolean") return node;
+  return undefined;
+}
+
+export function yamlMapGet(
+  map: YAMLMap | null | undefined,
+  key: string
+): unknown {
+  if (!map) return undefined;
+  for (const item of map.items) {
+    if (isPair(item) && scalarString(item.key) === key) {
+      return item.value;
+    }
+  }
+  return undefined;
+}
+
+export function yamlMapHas(
+  map: YAMLMap | null | undefined,
+  key: string
+): boolean {
+  if (!map) return false;
+  for (const item of map.items) {
+    if (isPair(item) && scalarString(item.key) === key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function yamlMapEntries(
+  map: YAMLMap | null | undefined
+): Array<[string, unknown, Pair]> {
+  if (!map) return [];
+  const out: Array<[string, unknown, Pair]> = [];
+  for (const item of map.items) {
+    if (!isPair(item)) continue;
+    const k = scalarString(item.key);
+    if (k !== undefined) {
+      out.push([k, item.value, item]);
+    }
+  }
+  return out;
+}
+
+export function yamlMapSet(
+  doc: Document,
+  map: YAMLMap,
+  key: string,
+  value: unknown
+): void {
+  const nodeVal = isNode(value) ? value : doc.createNode(value);
+  for (const item of map.items) {
+    if (isPair(item) && scalarString(item.key) === key) {
+      item.value = nodeVal;
+      return;
+    }
+  }
+  map.items.push(new Pair(new Scalar(key), nodeVal));
+}
+
+export function yamlMapDelete(map: YAMLMap, key: string): boolean {
+  const idx = map.items.findIndex(
+    (item) => isPair(item) && scalarString(item.key) === key
+  );
+  if (idx === -1) return false;
+  map.items.splice(idx, 1);
+  return true;
+}
+
+export function yamlMapRenameKey(
+  map: YAMLMap,
+  oldKey: string,
+  newKey: string
+): boolean {
+  for (const item of map.items) {
+    if (isPair(item) && scalarString(item.key) === oldKey) {
+      if (isScalar(item.key)) {
+        item.key.value = newKey;
+      } else {
+        item.key = new Scalar(newKey);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+export function ensureYamlMap(
+  doc: Document,
+  parent: YAMLMap,
+  key: string
+): YAMLMap {
+  const existing = yamlMapGet(parent, key);
+  if (isMap(existing)) return existing;
+  const created = new YAMLMap();
+  yamlMapSet(doc, parent, key, created);
+  return created;
+}
+
+export function ensureYamlSeq(
+  doc: Document,
+  parent: YAMLMap,
+  key: string
+): YAMLSeq {
+  const existing = yamlMapGet(parent, key);
+  if (isSeq(existing)) return existing;
+  const created = new YAMLSeq();
+  yamlMapSet(doc, parent, key, created);
+  return created;
+}
+
+// ---------------------------------------------------------------------------
+// Parsing YAML AST -> Read Model
+// ---------------------------------------------------------------------------
+
+function parseBlackboardNode(node: unknown): Record<string, BlackboardKeyDef> {
+  const out = dict<BlackboardKeyDef>();
+  if (!isMap(node)) return out;
+  for (const [name, spec] of yamlMapEntries(node)) {
+    const simpleType = scalarString(spec);
+    if (simpleType !== undefined && !isMap(spec)) {
+      ownSet(out, name, { name, type: simpleType });
+    } else if (isMap(spec)) {
+      const accessRaw = scalarString(yamlMapGet(spec, "access"));
+      const access: BlackboardAccess | undefined =
+        accessRaw === "input" ||
+        accessRaw === "output" ||
+        accessRaw === "protected"
+          ? accessRaw
+          : undefined;
+      const defNode = yamlMapGet(spec, "default");
+      const defStr =
+        defNode !== undefined && (!isScalar(defNode) || defNode.value !== null)
+          ? scalarString(defNode)
+          : undefined;
+      ownSet(out, name, {
+        name,
+        type: scalarString(yamlMapGet(spec, "type")) ?? "double",
+        ...(access ? { access } : {}),
+        ...(defStr !== undefined ? { default: defStr } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+function parseInMappingNode(node: unknown): Record<string, KeyMappingValue> {
+  const out = dict<KeyMappingValue>();
+  if (!isMap(node)) return out;
+  for (const [childKey, rhs] of yamlMapEntries(node)) {
+    if (isScalar(rhs)) {
+      if (typeof rhs.value === "string") {
+        ownSet(out, childKey, { kind: "key", key: rhs.value });
+      } else if (
+        typeof rhs.value === "number" ||
+        typeof rhs.value === "boolean"
+      ) {
+        ownSet(out, childKey, { kind: "value", value: rhs.value });
+      } else if (typeof rhs.value === "bigint") {
+        ownSet(out, childKey, { kind: "value", value: rhs.value.toString(10) });
+      }
+    } else if (isMap(rhs) && yamlMapHas(rhs, "value")) {
+      const valNode = yamlMapGet(rhs, "value");
+      if (isScalar(valNode)) {
+        const v = valNode.value;
+        ownSet(out, childKey, {
+          kind: "value",
+          value:
+            typeof v === "string" ||
+            typeof v === "number" ||
+            typeof v === "boolean"
+              ? v
+              : typeof v === "bigint"
+              ? v.toString(10)
+              : String(v ?? ""),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function parseOutMappingNode(node: unknown): Record<string, string> {
+  const out = dict<string>();
+  if (!isMap(node)) return out;
+  for (const [parentKey, rhs] of yamlMapEntries(node)) {
+    const childKey = scalarString(rhs);
+    if (childKey !== undefined) {
+      ownSet(out, parentKey, childKey);
+    }
+  }
+  return out;
+}
+
+function parseChildListNode(node: unknown): ChildWrapperDef[] {
+  if (!isSeq(node)) return [];
+  const out: ChildWrapperDef[] = [];
+  for (const item of node.items) {
+    if (isScalar(item) && typeof item.value === "string") {
+      out.push({ ref: item.value, in: dict(), out: dict() });
+    } else if (isMap(item)) {
+      const entries = yamlMapEntries(item);
+      if (entries.length === 1) {
+        const [ref, opts] = entries[0]!;
+        const optMap = isMap(opts) ? opts : null;
+        out.push({
+          ref,
+          in: parseInMappingNode(yamlMapGet(optMap, "in")),
+          out: parseOutMappingNode(yamlMapGet(optMap, "out")),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function parsePlanConditionNode(node: unknown): PlanConditionRef | undefined {
+  if (node === undefined || node === null) return undefined;
+  if (isScalar(node)) {
+    if (node.value === null) return undefined;
+    if (typeof node.value === "string") return { expr: node.value };
+    return undefined;
+  }
+  if (isMap(node)) {
+    const cond = scalarString(yamlMapGet(node, "condition"));
+    const expr = scalarString(yamlMapGet(node, "expr"));
+    const lib = scalarString(yamlMapGet(node, "library"));
+    const condStr = scalarString(yamlMapGet(node, "conditionString"));
+    if (!cond && expr === undefined && !lib && !condStr) return undefined;
+    return {
+      ...(cond ? { condition: cond } : {}),
+      ...(expr !== undefined ? { expr } : {}),
+      ...(lib ? { library: lib } : {}),
+    };
+  }
+  return undefined;
+}
+
+function parseMaxCardinality(node: unknown): number {
+  if (node === undefined || node === null) return ALICA_INT_MAX;
+  if (isScalar(node)) {
+    const v = node.value;
+    if (v === null || v === undefined) return ALICA_INT_MAX;
+    if (typeof v === "number") {
+      return Number.isFinite(v) ? v : ALICA_INT_MAX;
+    }
+    if (typeof v === "bigint") {
+      return Number(v);
+    }
+    if (typeof v === "string") {
+      const low = v.trim().toLowerCase();
+      if (low === "inf" || low === "infinity" || low === "unbounded") {
+        return ALICA_INT_MAX;
+      }
+      const parsed = Number(low);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return ALICA_INT_MAX;
+}
+
+export function createEmptyProject(sourceYaml = ""): AlicaProject {
+  return {
+    sourceYaml,
+    taskRepositoryName: "TaskRepository",
+    tasks: [],
+    conditionRepositoryName: "ConditionRepository",
+    conditions: dict(),
+    behaviours: dict(),
+    plans: dict(),
+    plantypes: dict(),
+    placeholders: dict(),
+    roleSetName: "RoleSet",
+    roles: dict(),
+    layout: dict(),
+  };
+}
+
+export function parseAlicaYaml(
+  yamlText: string,
+  layoutYaml?: string
+): {
   project: AlicaProject | null;
   error: string | null;
 } {
-  let doc: unknown;
-  try {
-    doc = parse(yamlText);
-  } catch (err: unknown) {
-    return {
-      project: null,
-      error: err instanceof Error ? err.message : "Failed to parse YAML.",
-    };
+  const { doc, error } = parseYamlDocStrict(yamlText);
+  if (error || !doc) {
+    return { project: null, error: error ?? "Failed to parse YAML." };
   }
 
-  if (doc === null || doc === undefined) {
-    return { project: createEmptyProject(), error: null };
+  const project = createEmptyProject(yamlText);
+  if (doc.contents === null || doc.contents === undefined) {
+    if (layoutYaml) {
+      const parsedLayout = parseLayoutYaml(layoutYaml);
+      if (parsedLayout.layout) project.layout = parsedLayout.layout;
+    }
+    return { project, error: null };
   }
-  if (!isRecord(doc)) {
+  if (!isMap(doc.contents)) {
     return { project: null, error: "ALICA YAML root must be a mapping." };
   }
 
-  const project = createEmptyProject();
-  if (typeof doc.library === "string") {
-    project.library = doc.library;
+  const root = doc.contents;
+  const rootLib = scalarString(yamlMapGet(root, "library"));
+  if (rootLib !== undefined) {
+    project.library = rootLib;
   }
 
-  // task_repository
-  if (
-    isRecord(doc.task_repository) &&
-    Array.isArray(doc.task_repository.tasks)
-  ) {
-    project.tasks = doc.task_repository.tasks.filter(
-      (t): t is string => typeof t === "string"
-    );
-  }
-
-  // condition_repository
-  if (
-    isRecord(doc.condition_repository) &&
-    isRecord(doc.condition_repository.conditions)
-  ) {
-    for (const [name, raw] of Object.entries(
-      doc.condition_repository.conditions
-    )) {
-      if (isRecord(raw)) {
-        project.conditions[name] = {
-          name,
-          ...(typeof raw.expr === "string" ? { expr: raw.expr } : {}),
-          ...(typeof raw.library === "string" ? { library: raw.library } : {}),
-          blackboard: parseBlackboard(raw.blackboard),
-        };
-      } else if (typeof raw === "string") {
-        project.conditions[name] = { name, expr: raw, blackboard: {} };
+  // task_repository (supports both sequence [A, B] and mapping { A: {...}, B: {...} })
+  const taskRepo = yamlMapGet(root, "task_repository");
+  if (isMap(taskRepo)) {
+    const repoName = scalarString(yamlMapGet(taskRepo, "name"));
+    if (repoName) project.taskRepositoryName = repoName;
+    const tasksNode = yamlMapGet(taskRepo, "tasks");
+    if (isSeq(tasksNode)) {
+      for (const item of tasksNode.items) {
+        const t = scalarString(item);
+        if (t !== undefined) {
+          project.tasks.push(t);
+        } else if (isMap(item)) {
+          const entries = yamlMapEntries(item);
+          if (entries.length === 1) project.tasks.push(entries[0]![0]);
+        }
+      }
+    } else if (isMap(tasksNode)) {
+      for (const [taskName] of yamlMapEntries(tasksNode)) {
+        project.tasks.push(taskName);
       }
     }
   }
 
-  // behaviours
-  if (isRecord(doc.behaviours)) {
-    for (const [name, raw] of Object.entries(doc.behaviours)) {
-      if (!isRecord(raw)) continue;
-      project.behaviours[name] = {
-        name,
-        library:
-          typeof raw.library === "string" ? raw.library : project.library ?? "",
-        frequency: typeof raw.frequency === "number" ? raw.frequency : 30,
-        implementation:
-          typeof raw.implementation === "string" ? raw.implementation : name,
-        blackboard: parseBlackboard(raw.blackboard),
-      };
+  // condition_repository
+  const condRepo = yamlMapGet(root, "condition_repository");
+  if (isMap(condRepo)) {
+    const repoName = scalarString(yamlMapGet(condRepo, "name"));
+    if (repoName) project.conditionRepositoryName = repoName;
+    const condsNode = yamlMapGet(condRepo, "conditions");
+    if (isMap(condsNode)) {
+      for (const [name, spec] of yamlMapEntries(condsNode)) {
+        if (isMap(spec)) {
+          const expr = scalarString(yamlMapGet(spec, "expr"));
+          const lib = scalarString(yamlMapGet(spec, "library"));
+          ownSet(project.conditions, name, {
+            name,
+            ...(expr !== undefined ? { expr } : {}),
+            ...(lib !== undefined ? { library: lib } : {}),
+            blackboard: parseBlackboardNode(yamlMapGet(spec, "blackboard")),
+          });
+        } else if (isScalar(spec) && typeof spec.value === "string") {
+          ownSet(project.conditions, name, {
+            name,
+            expr: spec.value,
+            blackboard: dict<BlackboardKeyDef>(),
+          });
+        } else {
+          ownSet(project.conditions, name, {
+            name,
+            blackboard: dict<BlackboardKeyDef>(),
+          });
+        }
+      }
     }
   }
 
-  // plantypes
-  if (isRecord(doc.plantypes)) {
-    for (const [name, raw] of Object.entries(doc.plantypes)) {
-      if (!isRecord(raw)) continue;
-      project.plantypes[name] = {
+  // behaviours (default implementation is "" matching alicaplan BEHAVIOUR_DEFAULTS!)
+  const behsNode = yamlMapGet(root, "behaviours");
+  if (isMap(behsNode)) {
+    for (const [name, spec] of yamlMapEntries(behsNode)) {
+      const specMap = isMap(spec) ? spec : null;
+      ownSet(project.behaviours, name, {
         name,
-        plans: Array.isArray(raw.plans)
-          ? raw.plans.filter((p): p is string => typeof p === "string")
-          : [],
-        blackboard: parseBlackboard(raw.blackboard),
-      };
+        library:
+          scalarString(yamlMapGet(specMap, "library")) ?? project.library ?? "",
+        frequency:
+          scalarNumber(yamlMapGet(specMap, "frequency")) ??
+          DEFAULT_BEHAVIOUR_FREQUENCY,
+        implementation:
+          scalarString(yamlMapGet(specMap, "implementation")) ?? "",
+        blackboard: parseBlackboardNode(yamlMapGet(specMap, "blackboard")),
+      });
+    }
+  }
+
+  // plantypes (supports both sequence and mapping for plans)
+  const ptsNode = yamlMapGet(root, "plantypes");
+  if (isMap(ptsNode)) {
+    for (const [name, spec] of yamlMapEntries(ptsNode)) {
+      const specMap = isMap(spec) ? spec : null;
+      const plansNode = yamlMapGet(specMap, "plans");
+      const plans: string[] = [];
+      if (isSeq(plansNode)) {
+        for (const item of plansNode.items) {
+          const p = scalarString(item);
+          if (p !== undefined) {
+            plans.push(p);
+          } else if (isMap(item)) {
+            const entries = yamlMapEntries(item);
+            if (entries.length === 1) plans.push(entries[0]![0]);
+          }
+        }
+      } else if (isMap(plansNode)) {
+        for (const [planRef] of yamlMapEntries(plansNode)) {
+          plans.push(planRef);
+        }
+      }
+      ownSet(project.plantypes, name, {
+        name,
+        plans,
+        blackboard: parseBlackboardNode(yamlMapGet(specMap, "blackboard")),
+      });
     }
   }
 
   // placeholders
-  if (isRecord(doc.placeholders)) {
-    for (const [name, raw] of Object.entries(doc.placeholders)) {
-      const rec = isRecord(raw) ? raw : {};
-      project.placeholders[name] = {
+  const plhsNode = yamlMapGet(root, "placeholders");
+  if (isMap(plhsNode)) {
+    for (const [name, spec] of yamlMapEntries(plhsNode)) {
+      const specMap = isMap(spec) ? spec : null;
+      ownSet(project.placeholders, name, {
         name,
-        blackboard: parseBlackboard(rec.blackboard),
-      };
+        blackboard: parseBlackboardNode(yamlMapGet(specMap, "blackboard")),
+      });
     }
   }
 
   // plans
-  if (isRecord(doc.plans)) {
-    for (const [name, raw] of Object.entries(doc.plans)) {
-      if (!isRecord(raw)) continue;
-      const entryPoints: EntryPointDef[] = [];
-      if (Array.isArray(raw.entryPoints)) {
-        for (const ep of raw.entryPoints) {
-          if (!isRecord(ep)) continue;
-          const min = typeof ep.min === "number" ? ep.min : 0;
-          const max =
-            typeof ep.max === "number"
-              ? ep.max
-              : ep.max === "inf" || ep.max === "unbounded"
-              ? 2147483647
-              : 1;
-          entryPoints.push({
-            task: typeof ep.task === "string" ? ep.task : "",
-            state: typeof ep.state === "string" ? ep.state : "",
+  const plansNode = yamlMapGet(root, "plans");
+  if (isMap(plansNode)) {
+    for (const [name, spec] of yamlMapEntries(plansNode)) {
+      if (!isMap(spec)) continue;
+
+      // Entry points with occurrence-qualified keys matching alicaplan ep_keys
+      const rawEps: Array<Omit<EntryPointDef, "key">> = [];
+      const epsNode = yamlMapGet(spec, "entryPoints");
+      if (isSeq(epsNode)) {
+        for (const epItem of epsNode.items) {
+          if (!isMap(epItem)) continue;
+          const task = scalarString(yamlMapGet(epItem, "task")) ?? "";
+          const state = scalarString(yamlMapGet(epItem, "state")) ?? "";
+          const min = scalarNumber(yamlMapGet(epItem, "min")) ?? 0;
+          const max = parseMaxCardinality(yamlMapGet(epItem, "max"));
+          const successRequired = scalarBoolean(
+            yamlMapGet(epItem, "successRequired")
+          );
+          rawEps.push({
+            task,
+            state,
             min,
             max,
-            ...(typeof ep.successRequired === "boolean"
-              ? { successRequired: ep.successRequired }
-              : {}),
+            ...(successRequired !== undefined ? { successRequired } : {}),
+          });
+        }
+      }
+      const epKeys = dupKeys(
+        rawEps.map((e) => e.task || "ep"),
+        " #"
+      );
+      const entryPoints: EntryPointDef[] = rawEps.map((ep, idx) => ({
+        ...ep,
+        key: epKeys[idx]!,
+      }));
+
+      // States (recognize success / failure keyword states like `success: null`!)
+      const states = dict<StateDef>();
+      const statesNode = yamlMapGet(spec, "states");
+      if (isMap(statesNode)) {
+        for (const [stateName, stateRaw] of yamlMapEntries(statesNode)) {
+          const kwMatch = TERMINAL_KEY_RE.exec(stateName);
+          const kwTerminal: TerminalKind | undefined = kwMatch
+            ? (kwMatch[1] as TerminalKind)
+            : undefined;
+
+          if (isSeq(stateRaw)) {
+            ownSet(states, stateName, {
+              name: stateName,
+              children: parseChildListNode(stateRaw),
+              ...(kwTerminal ? { terminal: kwTerminal } : {}),
+            });
+          } else if (isMap(stateRaw)) {
+            const explicitTerm = scalarString(yamlMapGet(stateRaw, "terminal"));
+            const terminal: TerminalKind | undefined =
+              explicitTerm === "success" || explicitTerm === "failure"
+                ? explicitTerm
+                : kwTerminal;
+            const comment = scalarString(yamlMapGet(stateRaw, "comment"));
+            ownSet(states, stateName, {
+              name: stateName,
+              children: parseChildListNode(yamlMapGet(stateRaw, "children")),
+              ...(terminal ? { terminal } : {}),
+              ...(comment !== undefined ? { comment } : {}),
+            });
+          } else {
+            // `success: null`, `failure: null`, or empty state
+            ownSet(states, stateName, {
+              name: stateName,
+              children: [],
+              ...(kwTerminal ? { terminal: kwTerminal } : {}),
+            });
+          }
+        }
+      }
+
+      // Transitions with occurrence-qualified keys matching alicaplan trans_keys
+      const rawTransitions: Array<Omit<TransitionDef, "id" | "key">> = [];
+      const trsNode = yamlMapGet(spec, "transitions");
+      if (isSeq(trsNode)) {
+        for (const trItem of trsNode.items) {
+          if (!isMap(trItem)) continue;
+          const entries = yamlMapEntries(trItem);
+          if (entries.length !== 1) continue;
+          const [arrow, rhs] = entries[0]!;
+          const sepIdx = arrow.indexOf(" -> ");
+          const altSepIdx = sepIdx === -1 ? arrow.indexOf("->") : sepIdx;
+          if (altSepIdx === -1) continue;
+          const sepLen = sepIdx === -1 ? 2 : 4;
+          const from = arrow.slice(0, altSepIdx).trim();
+          const to = arrow.slice(altSepIdx + sepLen).trim();
+          if (isScalar(rhs) && typeof rhs.value === "string") {
+            rawTransitions.push({
+              from,
+              to,
+              condition: rhs.value,
+              in: dict(),
+              out: dict(),
+            });
+          } else if (isMap(rhs)) {
+            const cond = scalarString(yamlMapGet(rhs, "condition"));
+            const expr = scalarString(yamlMapGet(rhs, "expr"));
+            const bbNode = yamlMapGet(rhs, "blackboard");
+            rawTransitions.push({
+              from,
+              to,
+              ...(cond !== undefined ? { condition: cond } : {}),
+              ...(expr !== undefined ? { expr } : {}),
+              in: parseInMappingNode(yamlMapGet(rhs, "in")),
+              out: parseOutMappingNode(yamlMapGet(rhs, "out")),
+              ...(isMap(bbNode)
+                ? { blackboard: parseBlackboardNode(bbNode) }
+                : {}),
+            });
+          }
+        }
+      }
+      const trKeys = dupKeys(
+        rawTransitions.map((t) => transitionLabel(t)),
+        " #"
+      );
+      const trByKey = new Map<string, string>();
+      const transitions: TransitionDef[] = rawTransitions.map((tr, idx) => {
+        const id = `tr_${idx}`;
+        const key = trKeys[idx]!;
+        trByKey.set(key, id);
+        return { ...tr, id, key };
+      });
+
+      // Synchronisations (defaults match alicaplan SYNC_DEFAULTS: syncTimeout=10000, talkTimeout=30)
+      const synchronisations = dict<SynchronisationDef>();
+      const syncsNode = yamlMapGet(spec, "synchronisations");
+      if (isMap(syncsNode)) {
+        for (const [sName, sRaw] of yamlMapEntries(syncsNode)) {
+          const sMap = isMap(sRaw) ? sRaw : null;
+          const tListNode = yamlMapGet(sMap, "transitions");
+          const labels: string[] = [];
+          const ids: string[] = [];
+          if (isSeq(tListNode)) {
+            for (const item of tListNode.items) {
+              const label = scalarString(item);
+              if (label !== undefined) {
+                labels.push(label);
+                const resolvedId = trByKey.get(label);
+                if (resolvedId) ids.push(resolvedId);
+              }
+            }
+          }
+          const failOnSyncTimeout = scalarBoolean(
+            yamlMapGet(sMap, "failOnSyncTimeout")
+          );
+          ownSet(synchronisations, sName, {
+            name: sName,
+            transitionIds: ids,
+            transitions: labels,
+            syncTimeout:
+              scalarNumber(yamlMapGet(sMap, "syncTimeout")) ??
+              DEFAULT_SYNC_TIMEOUT,
+            talkTimeout:
+              scalarNumber(yamlMapGet(sMap, "talkTimeout")) ??
+              DEFAULT_TALK_TIMEOUT,
+            ...(failOnSyncTimeout !== undefined ? { failOnSyncTimeout } : {}),
           });
         }
       }
 
-      const states: Record<string, StateDef> = {};
-      if (isRecord(raw.states)) {
-        for (const [stateName, stateRaw] of Object.entries(raw.states)) {
-          if (Array.isArray(stateRaw)) {
-            states[stateName] = {
-              name: stateName,
-              children: parseChildList(stateRaw),
-            };
-          } else if (isRecord(stateRaw)) {
-            const term =
-              stateRaw.terminal === "success" || stateRaw.terminal === "failure"
-                ? stateRaw.terminal
-                : undefined;
-            states[stateName] = {
-              name: stateName,
-              children: parseChildList(stateRaw.children),
-              ...(term ? { terminal: term } : {}),
-              ...(typeof stateRaw.comment === "string"
-                ? { comment: stateRaw.comment }
-                : {}),
-            };
-          } else {
-            states[stateName] = { name: stateName, children: [] };
-          }
-        }
-      }
+      const pre = parsePlanConditionNode(yamlMapGet(spec, "pre"));
+      const runtime = parsePlanConditionNode(yamlMapGet(spec, "runtime"));
+      const utilityThreshold = scalarNumber(
+        yamlMapGet(spec, "utilityThreshold")
+      );
 
-      const transitions: TransitionDef[] = [];
-      if (Array.isArray(raw.transitions)) {
-        raw.transitions.forEach((trRaw, idx) => {
-          if (!isRecord(trRaw)) return;
-          const entries = Object.entries(trRaw);
-          if (entries.length !== 1) return;
-          const [arrow, rhs] = entries[0]!;
-          const sepIdx = arrow.indexOf("->");
-          if (sepIdx === -1) return;
-          const from = arrow.slice(0, sepIdx).trim();
-          const to = arrow.slice(sepIdx + 2).trim();
-          if (typeof rhs === "string") {
-            transitions.push({
-              id: `tr_${idx}`,
-              from,
-              to,
-              condition: rhs,
-              in: {},
-              out: {},
-            });
-          } else if (isRecord(rhs)) {
-            transitions.push({
-              id: `tr_${idx}`,
-              from,
-              to,
-              ...(typeof rhs.condition === "string"
-                ? { condition: rhs.condition }
-                : {}),
-              ...(typeof rhs.expr === "string" ? { expr: rhs.expr } : {}),
-              in: parseInMapping(rhs.in),
-              out: parseOutMapping(rhs.out),
-              ...(rhs.blackboard
-                ? { blackboard: parseBlackboard(rhs.blackboard) }
-                : {}),
-            });
-          }
-        });
-      }
-
-      const synchronisations: Record<string, SynchronisationDef> = {};
-      if (isRecord(raw.synchronisations)) {
-        for (const [sName, sRaw] of Object.entries(raw.synchronisations)) {
-          if (!isRecord(sRaw)) continue;
-          synchronisations[sName] = {
-            name: sName,
-            transitions: Array.isArray(sRaw.transitions)
-              ? sRaw.transitions.filter(
-                  (t): t is string => typeof t === "string"
-                )
-              : [],
-            syncTimeout:
-              typeof sRaw.syncTimeout === "number" ? sRaw.syncTimeout : 3000,
-            talkTimeout:
-              typeof sRaw.talkTimeout === "number" ? sRaw.talkTimeout : 30,
-            ...(typeof sRaw.failOnSyncTimeout === "boolean"
-              ? { failOnSyncTimeout: sRaw.failOnSyncTimeout }
-              : {}),
-          };
-        }
-      }
-
-      project.plans[name] = {
+      ownSet(project.plans, name, {
         name,
-        master: raw.master === true,
-        blackboard: parseBlackboard(raw.blackboard),
+        master: scalarBoolean(yamlMapGet(spec, "master")) === true,
+        blackboard: parseBlackboardNode(yamlMapGet(spec, "blackboard")),
         entryPoints,
         states,
         transitions,
         synchronisations,
-        ...(parsePlanConditionRef(raw.pre)
-          ? { pre: parsePlanConditionRef(raw.pre) }
-          : {}),
-        ...(parsePlanConditionRef(raw.runtime)
-          ? { runtime: parsePlanConditionRef(raw.runtime) }
-          : {}),
-        ...(typeof raw.utilityThreshold === "number"
-          ? { utilityThreshold: raw.utilityThreshold }
-          : {}),
-      };
+        ...(pre ? { pre } : {}),
+        ...(runtime ? { runtime } : {}),
+        ...(utilityThreshold !== undefined ? { utilityThreshold } : {}),
+      });
     }
   }
 
   // roleset
-  if (isRecord(doc.roleset)) {
-    if (typeof doc.roleset.name === "string" && doc.roleset.name) {
-      project.roleSetName = doc.roleset.name;
-    }
-    if (isRecord(doc.roleset.roles)) {
-      for (const [roleName, roleRaw] of Object.entries(doc.roleset.roles)) {
-        if (!isRecord(roleRaw)) continue;
-        const priorities: Record<string, number> = {};
-        if (isRecord(roleRaw.priorities)) {
-          for (const [task, prio] of Object.entries(roleRaw.priorities)) {
-            if (typeof prio === "number" && Number.isFinite(prio)) {
-              priorities[task] = prio;
+  const rsNode = yamlMapGet(root, "roleset");
+  if (isMap(rsNode)) {
+    const rsName = scalarString(yamlMapGet(rsNode, "name"));
+    if (rsName) project.roleSetName = rsName;
+    const rolesNode = yamlMapGet(rsNode, "roles");
+    if (isMap(rolesNode)) {
+      for (const [roleName, roleRaw] of yamlMapEntries(rolesNode)) {
+        const priorities = dict<number>();
+        if (isMap(roleRaw)) {
+          const priosNode = yamlMapGet(roleRaw, "priorities");
+          if (isMap(priosNode)) {
+            for (const [task, prioNode] of yamlMapEntries(priosNode)) {
+              const prio = scalarNumber(prioNode);
+              if (prio !== undefined) ownSet(priorities, task, prio);
             }
           }
         }
-        project.roles[roleName] = { name: roleName, priorities };
+        ownSet(project.roles, roleName, { name: roleName, priorities });
       }
+    }
+  }
+
+  if (layoutYaml) {
+    const parsedLayout = parseLayoutYaml(layoutYaml);
+    if (parsedLayout.layout) {
+      project.layout = parsedLayout.layout;
     }
   }
 
   return { project, error: null };
 }
 
-export function createEmptyProject(): AlicaProject {
-  return {
-    tasks: [],
-    conditions: {},
-    behaviours: {},
-    plans: {},
-    plantypes: {},
-    placeholders: {},
-    roleSetName: "RoleSet",
-    roles: {},
-    layout: {},
-  };
-}
-
-function serializeBlackboard(
-  bb: Record<string, BlackboardKeyDef>
-): Record<string, unknown> | undefined {
-  const entries = Object.values(bb);
-  if (entries.length === 0) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const key of entries) {
-    if (!key.access && key.default === undefined) {
-      out[key.name] = key.type;
-    } else {
-      const obj: Record<string, unknown> = { type: key.type };
-      if (key.access) obj.access = key.access;
-      if (key.default !== undefined) obj.default = key.default;
-      out[key.name] = obj;
-    }
-  }
-  return out;
-}
-
-function serializeInMapping(
-  map: Record<string, KeyMappingValue>
-): Record<string, unknown> | undefined {
-  const entries = Object.entries(map);
-  if (entries.length === 0) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of entries) {
-    out[k] = v.kind === "value" ? { value: v.value } : v.key ?? "";
-  }
-  return out;
-}
-
 export function serializeProjectToYaml(project: AlicaProject): string {
-  const root: Record<string, unknown> = {};
-  if (project.library) {
-    root.library = project.library;
+  // All D2 operations update project.sourceYaml via lossless YAML.Document AST edits.
+  return project.sourceYaml;
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar .layout.yaml parse & serialize (compatible with alicaplan)
+// ---------------------------------------------------------------------------
+
+function parsePointPair(node: unknown): Point2D | null {
+  if (!isSeq(node) || node.items.length !== 2) return null;
+  const x = scalarNumber(node.items[0]);
+  const y = scalarNumber(node.items[1]);
+  if (x === undefined || y === undefined) return null;
+  return { x, y };
+}
+
+export function parseLayoutYaml(layoutYaml: string): {
+  layout: Record<string, PlanLayout> | null;
+  error: string | null;
+} {
+  const { doc, error } = parseYamlDocStrict(layoutYaml);
+  if (error || !doc) return { layout: null, error };
+  const out = dict<PlanLayout>();
+  if (doc.contents === null || doc.contents === undefined) {
+    return { layout: out, error: null };
   }
-  if (project.tasks.length > 0) {
-    root.task_repository = { tasks: [...project.tasks] };
+  if (!isMap(doc.contents)) {
+    return { layout: null, error: "Layout YAML root must be a mapping." };
   }
-  const condEntries = Object.values(project.conditions);
-  if (condEntries.length > 0) {
-    const conditions: Record<string, unknown> = {};
-    for (const c of condEntries) {
-      const obj: Record<string, unknown> = {};
-      const bb = serializeBlackboard(c.blackboard);
-      if (bb) obj.blackboard = bb;
-      if (c.expr !== undefined) obj.expr = c.expr;
-      if (c.library) obj.library = c.library;
-      conditions[c.name] = obj;
-    }
-    root.condition_repository = { conditions };
-  }
-  const behEntries = Object.values(project.behaviours);
-  if (behEntries.length > 0) {
-    const behaviours: Record<string, unknown> = {};
-    for (const b of behEntries) {
-      const obj: Record<string, unknown> = {
-        library: b.library,
-        frequency: b.frequency,
-        implementation: b.implementation,
-      };
-      const bb = serializeBlackboard(b.blackboard);
-      if (bb) obj.blackboard = bb;
-      behaviours[b.name] = obj;
-    }
-    root.behaviours = behaviours;
-  }
-  const ptEntries = Object.values(project.plantypes);
-  if (ptEntries.length > 0) {
-    const plantypes: Record<string, unknown> = {};
-    for (const pt of ptEntries) {
-      const obj: Record<string, unknown> = { plans: [...pt.plans] };
-      const bb = serializeBlackboard(pt.blackboard);
-      if (bb) obj.blackboard = bb;
-      plantypes[pt.name] = obj;
-    }
-    root.plantypes = plantypes;
-  }
-  const plhEntries = Object.values(project.placeholders);
-  if (plhEntries.length > 0) {
-    const placeholders: Record<string, unknown> = {};
-    for (const ph of plhEntries) {
-      const obj: Record<string, unknown> = {};
-      const bb = serializeBlackboard(ph.blackboard);
-      if (bb) obj.blackboard = bb;
-      placeholders[ph.name] = obj;
-    }
-    root.placeholders = placeholders;
-  }
-  const planEntries = Object.values(project.plans);
-  if (planEntries.length > 0) {
-    const plans: Record<string, unknown> = {};
-    for (const p of planEntries) {
-      const obj: Record<string, unknown> = {};
-      if (p.master) obj.master = true;
-      const bb = serializeBlackboard(p.blackboard);
-      if (bb) obj.blackboard = bb;
-      if (p.pre) obj.pre = p.pre;
-      if (p.runtime) obj.runtime = p.runtime;
-      if (p.utilityThreshold !== undefined)
-        obj.utilityThreshold = p.utilityThreshold;
-      obj.entryPoints = p.entryPoints.map((ep) => {
-        const epObj: Record<string, unknown> = {
-          task: ep.task,
-          state: ep.state,
-        };
-        if (!p.master || ep.min !== 0 || ep.max !== 1) {
-          epObj.min = ep.min;
-          epObj.max = ep.max;
-        }
-        if (ep.successRequired) epObj.successRequired = true;
-        return epObj;
-      });
-      const statesObj: Record<string, unknown> = {};
-      for (const st of Object.values(p.states)) {
-        const childrenArr = st.children.map((child) => {
-          const inMap = serializeInMapping(child.in);
-          const hasOut = Object.keys(child.out).length > 0;
-          if (!inMap && !hasOut) return child.ref;
-          const opts: Record<string, unknown> = {};
-          if (inMap) opts.in = inMap;
-          if (hasOut) opts.out = { ...child.out };
-          return { [child.ref]: opts };
-        });
-        if (st.terminal || st.comment) {
-          const stObj: Record<string, unknown> = {};
-          if (st.terminal) stObj.terminal = st.terminal;
-          if (st.comment) stObj.comment = st.comment;
-          if (childrenArr.length > 0) stObj.children = childrenArr;
-          statesObj[st.name] = stObj;
-        } else {
-          statesObj[st.name] = childrenArr;
-        }
+  for (const [planName, planNode] of yamlMapEntries(doc.contents)) {
+    if (!isMap(planNode)) continue;
+    const entryPoints = dict<Point2D>();
+    const states = dict<Point2D>();
+    const epsNode = yamlMapGet(planNode, "entryPoints");
+    if (isMap(epsNode)) {
+      for (const [epKey, ptNode] of yamlMapEntries(epsNode)) {
+        const pt = parsePointPair(ptNode);
+        if (pt) ownSet(entryPoints, epKey, pt);
       }
-      obj.states = statesObj;
-      if (p.transitions.length > 0) {
-        obj.transitions = p.transitions.map((tr) => {
-          const arrow = `${tr.from} -> ${tr.to}`;
-          const inMap = serializeInMapping(tr.in);
-          const hasOut = Object.keys(tr.out).length > 0;
-          if (tr.condition && !tr.expr && !inMap && !hasOut && !tr.blackboard) {
-            return { [arrow]: tr.condition };
-          }
-          const rhs: Record<string, unknown> = {};
-          if (tr.condition) rhs.condition = tr.condition;
-          if (tr.expr !== undefined) rhs.expr = tr.expr;
-          const tbb = tr.blackboard
-            ? serializeBlackboard(tr.blackboard)
-            : undefined;
-          if (tbb) rhs.blackboard = tbb;
-          if (inMap) rhs.in = inMap;
-          if (hasOut) rhs.out = { ...tr.out };
-          return { [arrow]: rhs };
-        });
+    }
+    const statesNode = yamlMapGet(planNode, "states");
+    if (isMap(statesNode)) {
+      for (const [stName, ptNode] of yamlMapEntries(statesNode)) {
+        const pt = parsePointPair(ptNode);
+        if (pt) ownSet(states, stName, pt);
       }
-      const syncEntries = Object.values(p.synchronisations);
-      if (syncEntries.length > 0) {
-        const syncs: Record<string, unknown> = {};
-        for (const s of syncEntries) {
-          const sObj: Record<string, unknown> = {
-            transitions: [...s.transitions],
-            syncTimeout: s.syncTimeout,
-            talkTimeout: s.talkTimeout,
-          };
-          if (s.failOnSyncTimeout) sObj.failOnSyncTimeout = true;
-          syncs[s.name] = sObj;
-        }
-        obj.synchronisations = syncs;
+    }
+    ownSet(out, planName, { entryPoints, states });
+  }
+  return { layout: out, error: null };
+}
+
+export function serializeLayoutYaml(
+  layout: Record<string, PlanLayout>,
+  existingLayoutYaml?: string
+): string {
+  if (Object.keys(layout).length === 0 && !existingLayoutYaml?.trim()) {
+    return "";
+  }
+  const parsed = existingLayoutYaml
+    ? parseYamlDocStrict(existingLayoutYaml)
+    : null;
+  const doc =
+    parsed?.doc && isMap(parsed.doc.contents)
+      ? parsed.doc
+      : new Document(new YAMLMap());
+  if (!isMap(doc.contents)) {
+    doc.contents = new YAMLMap();
+  }
+  const root = doc.contents as YAMLMap;
+
+  for (const [planName] of yamlMapEntries(root)) {
+    if (!ownHas(layout, planName)) {
+      yamlMapDelete(root, planName);
+    }
+  }
+
+  for (const [planName, planLayout] of Object.entries(layout)) {
+    const planMap = ensureYamlMap(doc, root, planName);
+    const epMap = ensureYamlMap(doc, planMap, "entryPoints");
+    for (const [epKey] of yamlMapEntries(epMap)) {
+      if (!ownHas(planLayout.entryPoints, epKey)) {
+        yamlMapDelete(epMap, epKey);
       }
-      plans[p.name] = obj;
     }
-    root.plans = plans;
+    for (const [epKey, pt] of Object.entries(planLayout.entryPoints)) {
+      const seq = new YAMLSeq();
+      seq.flow = true;
+      seq.items = [new Scalar(Math.round(pt.x)), new Scalar(Math.round(pt.y))];
+      yamlMapSet(doc, epMap, epKey, seq);
+    }
+    const stMap = ensureYamlMap(doc, planMap, "states");
+    for (const [stName] of yamlMapEntries(stMap)) {
+      if (!ownHas(planLayout.states, stName)) {
+        yamlMapDelete(stMap, stName);
+      }
+    }
+    for (const [stName, pt] of Object.entries(planLayout.states)) {
+      const seq = new YAMLSeq();
+      seq.flow = true;
+      seq.items = [new Scalar(Math.round(pt.x)), new Scalar(Math.round(pt.y))];
+      yamlMapSet(doc, stMap, stName, seq);
+    }
   }
-  const roleEntries = Object.values(project.roles);
-  if (roleEntries.length > 0) {
-    const roles: Record<string, unknown> = {};
-    for (const r of roleEntries) {
-      roles[r.name] = { priorities: { ...r.priorities } };
-    }
-    const rsObj: Record<string, unknown> = { roles };
-    if (project.roleSetName && project.roleSetName !== "RoleSet") {
-      rsObj.name = project.roleSetName;
-    }
-    root.roleset = rsObj;
+  return doc.toString({ lineWidth: 120 });
+}
+
+// ---------------------------------------------------------------------------
+// Reference resolution, hierarchy, usage index, client checker
+// ---------------------------------------------------------------------------
+
+export function resolveElementTarget(
+  project: AlicaProject,
+  rawRef: string
+): { kind: ElementKind; name: string } {
+  const { baseName, ext } = parseElementRef(rawRef);
+  if (ext === ".pml") {
+    return ownHas(project.plans, baseName)
+      ? { kind: "plan", name: baseName }
+      : { kind: "unknown", name: baseName };
   }
-  return stringify(root, { lineWidth: 120 });
+  if (ext === ".beh") {
+    return ownHas(project.behaviours, baseName)
+      ? { kind: "behaviour", name: baseName }
+      : { kind: "unknown", name: baseName };
+  }
+  if (ext === ".pty") {
+    return ownHas(project.plantypes, baseName)
+      ? { kind: "plantype", name: baseName }
+      : { kind: "unknown", name: baseName };
+  }
+  if (ext === ".plh") {
+    return ownHas(project.placeholders, baseName)
+      ? { kind: "placeholder", name: baseName }
+      : { kind: "unknown", name: baseName };
+  }
+  if (ownHas(project.plans, baseName)) return { kind: "plan", name: baseName };
+  if (ownHas(project.behaviours, baseName))
+    return { kind: "behaviour", name: baseName };
+  if (ownHas(project.plantypes, baseName))
+    return { kind: "plantype", name: baseName };
+  if (ownHas(project.placeholders, baseName))
+    return { kind: "placeholder", name: baseName };
+  return { kind: "unknown", name: baseName };
 }
 
 export function resolveElementKind(
   project: AlicaProject,
-  name: string
+  ref: string
 ): ElementKind {
-  if (Object.prototype.hasOwnProperty.call(project.plans, name)) return "plan";
-  if (Object.prototype.hasOwnProperty.call(project.behaviours, name))
-    return "behaviour";
-  if (Object.prototype.hasOwnProperty.call(project.plantypes, name))
-    return "plantype";
-  if (Object.prototype.hasOwnProperty.call(project.placeholders, name))
-    return "placeholder";
-  return "unknown";
+  return resolveElementTarget(project, ref).kind;
 }
 
 export function getElementBlackboard(
   project: AlicaProject,
-  name: string
+  ref: string
 ): Record<string, BlackboardKeyDef> {
-  if (project.plans[name]) return project.plans[name]!.blackboard;
-  if (project.behaviours[name]) return project.behaviours[name]!.blackboard;
-  if (project.plantypes[name]) return project.plantypes[name]!.blackboard;
-  if (project.placeholders[name]) return project.placeholders[name]!.blackboard;
-  return {};
+  const { kind, name } = resolveElementTarget(project, ref);
+  if (kind === "plan") return ownGet(project.plans, name)?.blackboard ?? dict();
+  if (kind === "behaviour")
+    return ownGet(project.behaviours, name)?.blackboard ?? dict();
+  if (kind === "plantype")
+    return ownGet(project.plantypes, name)?.blackboard ?? dict();
+  if (kind === "placeholder")
+    return ownGet(project.placeholders, name)?.blackboard ?? dict();
+  return dict();
+}
+
+export function resolveCondition(
+  project: AlicaProject,
+  rawRef: string
+): ConditionDef | undefined {
+  const exact = ownGet(project.conditions, rawRef);
+  if (exact) return exact;
+  const parsed = parseNestedRef(rawRef);
+  if (
+    parsed.repoPrefix === null ||
+    parsed.repoPrefix === project.conditionRepositoryName
+  ) {
+    return ownGet(project.conditions, parsed.name);
+  }
+  return undefined;
+}
+
+export function resolveTaskName(
+  project: AlicaProject,
+  rawRef: string
+): string | null {
+  if (project.tasks.includes(rawRef)) return rawRef;
+  const parsed = parseNestedRef(rawRef);
+  if (
+    (parsed.repoPrefix === null ||
+      parsed.repoPrefix === project.taskRepositoryName) &&
+    project.tasks.includes(parsed.name)
+  ) {
+    return parsed.name;
+  }
+  return null;
 }
 
 export function buildUsageIndex(project: AlicaProject): UsageIndex {
-  const planUseCount: Record<string, number> = {};
-  const usedInSets: Record<string, Set<string>> = {};
+  const planUseCount = dict<number>();
+  const usedInSets = new Map<string, Set<string>>();
 
   const addUse = (key: string, where: string) => {
-    if (!usedInSets[key]) usedInSets[key] = new Set();
-    usedInSets[key]!.add(where);
+    let set = usedInSets.get(key);
+    if (!set) {
+      set = new Set();
+      usedInSets.set(key, set);
+    }
+    set.add(where);
   };
 
   for (const plan of Object.values(project.plans)) {
     if (plan.master) {
-      planUseCount[plan.name] = (planUseCount[plan.name] ?? 0) + 1;
+      ownSet(
+        planUseCount,
+        plan.name,
+        (ownGet(planUseCount, plan.name) ?? 0) + 1
+      );
     }
     for (const ep of plan.entryPoints) {
-      if (ep.task) addUse(`task:${ep.task}`, plan.name);
+      const taskName = resolveTaskName(project, ep.task) ?? ep.task;
+      if (taskName) addUse(`task:${taskName}`, plan.name);
     }
     for (const st of Object.values(plan.states)) {
       for (const child of st.children) {
-        addUse(`element:${child.ref}`, `${plan.name}.${st.name}`);
-        if (project.plans[child.ref]) {
-          planUseCount[child.ref] = (planUseCount[child.ref] ?? 0) + 1;
+        const target = resolveElementTarget(project, child.ref);
+        addUse(`element:${target.name}`, `${plan.name}.${st.name}`);
+        if (target.kind === "plan") {
+          ownSet(
+            planUseCount,
+            target.name,
+            (ownGet(planUseCount, target.name) ?? 0) + 1
+          );
         }
       }
     }
     for (const tr of plan.transitions) {
       if (tr.condition) {
+        const cond = resolveCondition(project, tr.condition);
         addUse(
-          `condition:${tr.condition}`,
-          `${plan.name} (${tr.from} -> ${tr.to})`
+          `condition:${cond?.name ?? tr.condition}`,
+          `${plan.name} (${tr.key})`
         );
       }
     }
   }
 
   for (const pt of Object.values(project.plantypes)) {
-    for (const pName of pt.plans) {
-      addUse(`element:${pName}`, `plantype:${pt.name}`);
-      if (project.plans[pName]) {
-        planUseCount[pName] = (planUseCount[pName] ?? 0) + 1;
+    for (const pRef of pt.plans) {
+      const target = resolveElementTarget(project, pRef);
+      addUse(`element:${target.name}`, `plantype:${pt.name}`);
+      if (target.kind === "plan") {
+        ownSet(
+          planUseCount,
+          target.name,
+          (ownGet(planUseCount, target.name) ?? 0) + 1
+        );
       }
     }
   }
 
-  const usedIn: Record<string, string[]> = {};
-  for (const [k, set] of Object.entries(usedInSets)) {
-    usedIn[k] = Array.from(set).sort();
+  const usedIn = dict<string[]>();
+  for (const [k, set] of usedInSets.entries()) {
+    ownSet(usedIn, k, Array.from(set).sort());
   }
   return { planUseCount, usedIn };
 }
@@ -825,16 +1295,19 @@ export function buildHierarchy(project: AlicaProject): HierarchyNode[] {
     const path = [...ancestors, planName];
     const children: HierarchyNode[] = [];
     if (!isCycle) {
-      const plan = project.plans[planName];
+      const plan = ownGet(project.plans, planName);
       if (plan) {
         const childPlanNames = new Set<string>();
         for (const st of Object.values(plan.states)) {
           for (const child of st.children) {
-            if (project.plans[child.ref]) {
-              childPlanNames.add(child.ref);
-            } else if (project.plantypes[child.ref]) {
-              for (const ptPlan of project.plantypes[child.ref]!.plans) {
-                if (project.plans[ptPlan]) childPlanNames.add(ptPlan);
+            const target = resolveElementTarget(project, child.ref);
+            if (target.kind === "plan") {
+              childPlanNames.add(target.name);
+            } else if (target.kind === "plantype") {
+              const pt = ownGet(project.plantypes, target.name);
+              for (const ptPlanRef of pt?.plans ?? []) {
+                const ptTarget = resolveElementTarget(project, ptPlanRef);
+                if (ptTarget.kind === "plan") childPlanNames.add(ptTarget.name);
               }
             }
           }
@@ -848,7 +1321,7 @@ export function buildHierarchy(project: AlicaProject): HierarchyNode[] {
       planName,
       depth,
       isCycle,
-      usedCount: planUseCount[planName] ?? 0,
+      usedCount: ownGet(planUseCount, planName) ?? 0,
       path,
       children,
     };
@@ -880,7 +1353,7 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
   for (const plan of plans) {
     const reachable = new Set<string>();
     for (const ep of plan.entryPoints) {
-      if (!project.tasks.includes(ep.task)) {
+      if (resolveTaskName(project, ep.task) === null) {
         findings.push({
           severity: "error",
           code: "unknown-task",
@@ -889,7 +1362,7 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
           message: `Entry point references unknown task '${ep.task}'.`,
         });
       }
-      if (!plan.states[ep.state]) {
+      if (!ownHas(plan.states, ep.state)) {
         findings.push({
           severity: "error",
           code: "unknown-entry-state",
@@ -902,12 +1375,15 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
       }
     }
 
-    // BFS reachability from entry points
     const queue = Array.from(reachable);
     while (queue.length > 0) {
       const cur = queue.shift()!;
       for (const tr of plan.transitions) {
-        if (tr.from === cur && plan.states[tr.to] && !reachable.has(tr.to)) {
+        if (
+          tr.from === cur &&
+          ownHas(plan.states, tr.to) &&
+          !reachable.has(tr.to)
+        ) {
           reachable.add(tr.to);
           queue.push(tr.to);
         }
@@ -943,8 +1419,8 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
         });
       }
       for (const child of st.children) {
-        const kind = resolveElementKind(project, child.ref);
-        if (kind === "unknown") {
+        const target = resolveElementTarget(project, child.ref);
+        if (target.kind === "unknown") {
           findings.push({
             severity: "error",
             code: "unknown-child",
@@ -956,7 +1432,7 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
         }
         const childBb = getElementBlackboard(project, child.ref);
         for (const [childKey, mapping] of Object.entries(child.in)) {
-          const targetDef = childBb[childKey];
+          const targetDef = ownGet(childBb, childKey);
           if (!targetDef) {
             findings.push({
               severity: "error",
@@ -968,7 +1444,7 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
             continue;
           }
           if (mapping.kind === "key" && mapping.key) {
-            const parentDef = plan.blackboard[mapping.key];
+            const parentDef = ownGet(plan.blackboard, mapping.key);
             if (!parentDef) {
               findings.push({
                 severity: "error",
@@ -989,8 +1465,8 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
           }
         }
         for (const [parentKey, childKey] of Object.entries(child.out)) {
-          const parentDef = plan.blackboard[parentKey];
-          const childDef = childBb[childKey];
+          const parentDef = ownGet(plan.blackboard, parentKey);
+          const childDef = ownGet(childBb, childKey);
           if (!parentDef) {
             findings.push({
               severity: "error",
@@ -1022,8 +1498,23 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
       }
     }
 
+    const validTrKeys = new Set(plan.transitions.map((t) => t.key));
+    for (const sync of Object.values(plan.synchronisations)) {
+      for (const label of sync.transitions) {
+        if (!validTrKeys.has(label)) {
+          findings.push({
+            severity: "error",
+            code: "unknown-sync-transition",
+            plan: plan.name,
+            element: sync.name,
+            message: `Synchronisation '${sync.name}' references missing transition '${label}'.`,
+          });
+        }
+      }
+    }
+
     for (const tr of plan.transitions) {
-      if (!plan.states[tr.from] || !plan.states[tr.to]) {
+      if (!ownHas(plan.states, tr.from) || !ownHas(plan.states, tr.to)) {
         findings.push({
           severity: "error",
           code: "invalid-transition",
@@ -1032,7 +1523,10 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
           message: `Transition '${tr.from} -> ${tr.to}' references an unknown state.`,
         });
       }
-      if (tr.condition && !project.conditions[tr.condition]) {
+      const resolvedCond = tr.condition
+        ? resolveCondition(project, tr.condition)
+        : undefined;
+      if (tr.condition && !resolvedCond) {
         findings.push({
           severity: "error",
           code: "unknown-condition",
@@ -1042,10 +1536,10 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
         });
       }
       const condBb = tr.condition
-        ? project.conditions[tr.condition]?.blackboard ?? {}
-        : tr.blackboard ?? {};
+        ? resolvedCond?.blackboard ?? dict()
+        : tr.blackboard ?? dict();
       for (const [condKey, mapping] of Object.entries(tr.in)) {
-        const condDef = condBb[condKey];
+        const condDef = ownGet(condBb, condKey);
         if (!condDef) {
           findings.push({
             severity: "error",
@@ -1057,7 +1551,7 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
           continue;
         }
         if (mapping.kind === "key" && mapping.key) {
-          const parentDef = plan.blackboard[mapping.key];
+          const parentDef = ownGet(plan.blackboard, mapping.key);
           if (!parentDef) {
             findings.push({
               severity: "error",

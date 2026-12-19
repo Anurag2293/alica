@@ -1,8 +1,12 @@
 import {
   type AlicaProject,
   type BlackboardKeyDef,
+  dict,
   getElementBlackboard,
-  resolveElementKind,
+  ownGet,
+  ownHas,
+  resolveCondition,
+  resolveElementTarget,
 } from "./model.js";
 
 export interface DataFlowWire {
@@ -61,7 +65,7 @@ export function buildPlanDataFlow(
   project: AlicaProject,
   planName: string
 ): PlanDataFlow {
-  const plan = project.plans[planName];
+  const plan = ownGet(project.plans, planName);
   if (!plan) {
     return { planName, planKeys: [], columns: [], wires: [] };
   }
@@ -75,17 +79,17 @@ export function buildPlanDataFlow(
     state.children.forEach((child, idx) => {
       const colId = `state:${state.name}:child:${idx}:${child.ref}`;
       const childBb = getElementBlackboard(project, child.ref);
-      const kind = resolveElementKind(project, child.ref);
+      const target = resolveElementTarget(project, child.ref);
       columns.push({
         id: colId,
-        kind,
+        kind: target.kind,
         title: child.ref,
         subtitle: `State ${state.name}`,
         keys: Object.values(childBb),
       });
 
       for (const [childKey, mapping] of Object.entries(child.in)) {
-        const targetDef = childBb[childKey];
+        const targetDef = ownGet(childBb, childKey);
         if (mapping.kind === "value") {
           wires.push({
             id: `w_${wireSeq++}`,
@@ -99,7 +103,7 @@ export function buildPlanDataFlow(
             reason: !targetDef ? `Unknown key '${childKey}'` : undefined,
           });
         } else if (mapping.key) {
-          const parentDef = plan.blackboard[mapping.key];
+          const parentDef = ownGet(plan.blackboard, mapping.key);
           const mismatch =
             !parentDef || !targetDef || parentDef.type !== targetDef.type;
           const reason = !parentDef
@@ -124,8 +128,8 @@ export function buildPlanDataFlow(
       }
 
       for (const [parentKey, childKey] of Object.entries(child.out)) {
-        const parentDef = plan.blackboard[parentKey];
-        const targetDef = childBb[childKey];
+        const parentDef = ownGet(plan.blackboard, parentKey);
+        const targetDef = ownGet(childBb, childKey);
         const mismatch =
           !parentDef || !targetDef || parentDef.type !== targetDef.type;
         const reason = !parentDef
@@ -151,9 +155,12 @@ export function buildPlanDataFlow(
   }
 
   for (const tr of plan.transitions) {
+    const resolvedCond = tr.condition
+      ? resolveCondition(project, tr.condition)
+      : undefined;
     const condBb = tr.condition
-      ? project.conditions[tr.condition]?.blackboard ?? {}
-      : tr.blackboard ?? {};
+      ? resolvedCond?.blackboard ?? dict()
+      : tr.blackboard ?? dict();
     const hasMappings =
       Object.keys(tr.in).length > 0 || Object.keys(tr.out).length > 0;
     if (!hasMappings && Object.keys(condBb).length === 0) continue;
@@ -168,7 +175,7 @@ export function buildPlanDataFlow(
     });
 
     for (const [condKey, mapping] of Object.entries(tr.in)) {
-      const targetDef = condBb[condKey];
+      const targetDef = ownGet(condBb, condKey);
       if (mapping.kind === "value") {
         wires.push({
           id: `w_${wireSeq++}`,
@@ -182,7 +189,7 @@ export function buildPlanDataFlow(
           reason: !targetDef ? `Unknown condition key '${condKey}'` : undefined,
         });
       } else if (mapping.key) {
-        const parentDef = plan.blackboard[mapping.key];
+        const parentDef = ownGet(plan.blackboard, mapping.key);
         const mismatch =
           !parentDef || !targetDef || parentDef.type !== targetDef.type;
         const reason = !parentDef
@@ -212,7 +219,8 @@ export function buildPlanDataFlow(
 
 /**
  * Trace a blackboard key both UP into parent plans and DOWN into child plans,
- * behaviours, and transition conditions across the entire hierarchy.
+ * plan types (and their candidate plans), behaviours, and transition conditions
+ * across the entire hierarchy.
  */
 export function traceKeyAcrossHierarchy(
   project: AlicaProject,
@@ -220,92 +228,112 @@ export function traceKeyAcrossHierarchy(
   startKeyName: string
 ): KeyTraceHop[] {
   const hops: KeyTraceHop[] = [];
-  const visitedDown = new Set<string>([`${startPlanName}:${startKeyName}`]);
-  const visitedUp = new Set<string>([`${startPlanName}:${startKeyName}`]);
+  const visitedDown = new Set<string>([`${startPlanName}\0${startKeyName}`]);
+  const visitedUp = new Set<string>([`${startPlanName}\0${startKeyName}`]);
 
   // Traverse DOWN
   const downQueue: Array<{ planName: string; keyName: string; depth: number }> =
     [{ planName: startPlanName, keyName: startKeyName, depth: 0 }];
   while (downQueue.length > 0) {
     const cur = downQueue.shift()!;
-    const plan = project.plans[cur.planName];
+    const plan = ownGet(project.plans, cur.planName);
     if (!plan) continue;
-    const parentType = plan.blackboard[cur.keyName]?.type;
+    const parentType = ownGet(plan.blackboard, cur.keyName)?.type;
+
+    const pushDownTarget = (
+      childRef: string,
+      childKey: string,
+      flow: "in" | "out"
+    ) => {
+      const target = resolveElementTarget(project, childRef);
+      const childBb = getElementBlackboard(project, childRef);
+      const targetType = ownGet(childBb, childKey)?.type;
+      hops.push({
+        direction: "down",
+        fromPlan: cur.planName,
+        fromKey: cur.keyName,
+        toKind: target.kind,
+        toName: target.name,
+        toKey: childKey,
+        flow,
+        typeMismatch: !parentType || !targetType || parentType !== targetType,
+        depth: cur.depth + 1,
+      });
+
+      if (target.kind === "plan") {
+        const nextToken = `${target.name}\0${childKey}`;
+        if (!visitedDown.has(nextToken)) {
+          visitedDown.add(nextToken);
+          downQueue.push({
+            planName: target.name,
+            keyName: childKey,
+            depth: cur.depth + 1,
+          });
+        }
+      } else if (target.kind === "plantype") {
+        const pt = ownGet(project.plantypes, target.name);
+        for (const candRef of pt?.plans ?? []) {
+          const candTarget = resolveElementTarget(project, candRef);
+          if (candTarget.kind !== "plan") continue;
+          const candPlan = ownGet(project.plans, candTarget.name);
+          if (!candPlan || !ownHas(candPlan.blackboard, childKey)) continue;
+          const candType = ownGet(candPlan.blackboard, childKey)?.type;
+          hops.push({
+            direction: "down",
+            fromPlan: target.name,
+            fromKey: childKey,
+            toKind: "plan",
+            toName: candTarget.name,
+            toKey: childKey,
+            flow,
+            typeMismatch: !targetType || !candType || targetType !== candType,
+            depth: cur.depth + 2,
+          });
+          const nextToken = `${candTarget.name}\0${childKey}`;
+          if (!visitedDown.has(nextToken)) {
+            visitedDown.add(nextToken);
+            downQueue.push({
+              planName: candTarget.name,
+              keyName: childKey,
+              depth: cur.depth + 2,
+            });
+          }
+        }
+      }
+    };
 
     for (const state of Object.values(plan.states)) {
       for (const child of state.children) {
-        const kind = resolveElementKind(project, child.ref);
-        const childBb = getElementBlackboard(project, child.ref);
-
         for (const [childKey, mapping] of Object.entries(child.in)) {
           if (mapping.kind === "key" && mapping.key === cur.keyName) {
-            const targetType = childBb[childKey]?.type;
-            hops.push({
-              direction: "down",
-              fromPlan: cur.planName,
-              fromKey: cur.keyName,
-              toKind: kind,
-              toName: child.ref,
-              toKey: childKey,
-              flow: "in",
-              typeMismatch:
-                !parentType || !targetType || parentType !== targetType,
-              depth: cur.depth + 1,
-            });
-            const nextToken = `${child.ref}:${childKey}`;
-            if (kind === "plan" && !visitedDown.has(nextToken)) {
-              visitedDown.add(nextToken);
-              downQueue.push({
-                planName: child.ref,
-                keyName: childKey,
-                depth: cur.depth + 1,
-              });
-            }
+            pushDownTarget(child.ref, childKey, "in");
           }
         }
-
         for (const [parentKey, childKey] of Object.entries(child.out)) {
           if (parentKey === cur.keyName) {
-            const targetType = childBb[childKey]?.type;
-            hops.push({
-              direction: "down",
-              fromPlan: cur.planName,
-              fromKey: cur.keyName,
-              toKind: kind,
-              toName: child.ref,
-              toKey: childKey,
-              flow: "out",
-              typeMismatch:
-                !parentType || !targetType || parentType !== targetType,
-              depth: cur.depth + 1,
-            });
-            const nextToken = `${child.ref}:${childKey}`;
-            if (kind === "plan" && !visitedDown.has(nextToken)) {
-              visitedDown.add(nextToken);
-              downQueue.push({
-                planName: child.ref,
-                keyName: childKey,
-                depth: cur.depth + 1,
-              });
-            }
+            pushDownTarget(child.ref, childKey, "out");
           }
         }
       }
     }
 
     for (const tr of plan.transitions) {
+      const resolvedCond = tr.condition
+        ? resolveCondition(project, tr.condition)
+        : undefined;
       const condBb = tr.condition
-        ? project.conditions[tr.condition]?.blackboard ?? {}
-        : tr.blackboard ?? {};
+        ? resolvedCond?.blackboard ?? dict()
+        : tr.blackboard ?? dict();
       for (const [condKey, mapping] of Object.entries(tr.in)) {
         if (mapping.kind === "key" && mapping.key === cur.keyName) {
-          const targetType = condBb[condKey]?.type;
+          const targetType = ownGet(condBb, condKey)?.type;
           hops.push({
             direction: "down",
             fromPlan: cur.planName,
             fromKey: cur.keyName,
             toKind: "condition",
-            toName: tr.condition ?? `${tr.from} -> ${tr.to}`,
+            toName:
+              resolvedCond?.name ?? tr.condition ?? `${tr.from} -> ${tr.to}`,
             toKey: condKey,
             flow: "in",
             typeMismatch:
@@ -317,51 +345,75 @@ export function traceKeyAcrossHierarchy(
     }
   }
 
-  // Traverse UP into parent plans that map into this plan
+  // Traverse UP into parent plans that map into this plan (directly or via a plantype)
   const upQueue: Array<{ planName: string; keyName: string; depth: number }> = [
     { planName: startPlanName, keyName: startKeyName, depth: 0 },
   ];
   while (upQueue.length > 0) {
     const cur = upQueue.shift()!;
-    const childType =
-      project.plans[cur.planName]?.blackboard[cur.keyName]?.type;
+    const childType = ownGet(
+      ownGet(project.plans, cur.planName)?.blackboard,
+      cur.keyName
+    )?.type;
+
     for (const parentPlan of Object.values(project.plans)) {
       for (const state of Object.values(parentPlan.states)) {
         for (const child of state.children) {
-          if (child.ref !== cur.planName) continue;
-          for (const [childKey, mapping] of Object.entries(child.in)) {
-            if (
-              childKey === cur.keyName &&
-              mapping.kind === "key" &&
-              mapping.key
-            ) {
-              const parentType = parentPlan.blackboard[mapping.key]?.type;
+          const target = resolveElementTarget(project, child.ref);
+          let viaPlantype: string | null = null;
+          if (target.kind === "plan" && target.name === cur.planName) {
+            viaPlantype = null;
+          } else if (target.kind === "plantype") {
+            const pt = ownGet(project.plantypes, target.name);
+            const containsCur = (pt?.plans ?? []).some((candRef) => {
+              const cand = resolveElementTarget(project, candRef);
+              return cand.kind === "plan" && cand.name === cur.planName;
+            });
+            if (!containsCur) continue;
+            viaPlantype = target.name;
+          } else {
+            continue;
+          }
+
+          const recordUpHop = (parentKey: string, flow: "in" | "out") => {
+            const parentType = ownGet(parentPlan.blackboard, parentKey)?.type;
+            if (viaPlantype !== null) {
+              const ptType = ownGet(
+                ownGet(project.plantypes, viaPlantype)?.blackboard,
+                cur.keyName
+              )?.type;
               hops.push({
                 direction: "up",
                 fromPlan: cur.planName,
                 fromKey: cur.keyName,
-                toKind: "plan",
-                toName: parentPlan.name,
-                toKey: mapping.key,
-                flow: "in",
-                typeMismatch:
-                  !parentType || !childType || parentType !== childType,
+                toKind: "plantype",
+                toName: viaPlantype,
+                toKey: cur.keyName,
+                flow,
+                typeMismatch: !ptType || !childType || ptType !== childType,
                 depth: cur.depth + 1,
               });
-              const nextToken = `${parentPlan.name}:${mapping.key}`;
+              hops.push({
+                direction: "up",
+                fromPlan: viaPlantype,
+                fromKey: cur.keyName,
+                toKind: "plan",
+                toName: parentPlan.name,
+                toKey: parentKey,
+                flow,
+                typeMismatch: !parentType || !ptType || parentType !== ptType,
+                depth: cur.depth + 2,
+              });
+              const nextToken = `${parentPlan.name}\0${parentKey}`;
               if (!visitedUp.has(nextToken)) {
                 visitedUp.add(nextToken);
                 upQueue.push({
                   planName: parentPlan.name,
-                  keyName: mapping.key,
-                  depth: cur.depth + 1,
+                  keyName: parentKey,
+                  depth: cur.depth + 2,
                 });
               }
-            }
-          }
-          for (const [parentKey, childKey] of Object.entries(child.out)) {
-            if (childKey === cur.keyName) {
-              const parentType = parentPlan.blackboard[parentKey]?.type;
+            } else {
               hops.push({
                 direction: "up",
                 fromPlan: cur.planName,
@@ -369,12 +421,12 @@ export function traceKeyAcrossHierarchy(
                 toKind: "plan",
                 toName: parentPlan.name,
                 toKey: parentKey,
-                flow: "out",
+                flow,
                 typeMismatch:
                   !parentType || !childType || parentType !== childType,
                 depth: cur.depth + 1,
               });
-              const nextToken = `${parentPlan.name}:${parentKey}`;
+              const nextToken = `${parentPlan.name}\0${parentKey}`;
               if (!visitedUp.has(nextToken)) {
                 visitedUp.add(nextToken);
                 upQueue.push({
@@ -383,6 +435,21 @@ export function traceKeyAcrossHierarchy(
                   depth: cur.depth + 1,
                 });
               }
+            }
+          };
+
+          for (const [childKey, mapping] of Object.entries(child.in)) {
+            if (
+              childKey === cur.keyName &&
+              mapping.kind === "key" &&
+              mapping.key
+            ) {
+              recordUpHop(mapping.key, "in");
+            }
+          }
+          for (const [parentKey, childKey] of Object.entries(child.out)) {
+            if (childKey === cur.keyName) {
+              recordUpHop(parentKey, "out");
             }
           }
         }

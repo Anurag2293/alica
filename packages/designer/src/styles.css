@@ -79,6 +79,14 @@
   gap: 0.45rem;
 }
 
+.ad-parse-banner {
+  padding: 0.45rem 0.85rem;
+  background: #fef2f2;
+  border-bottom: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 0.82rem;
+}
+
 .ad-workspace {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr) 260px;

@@ -6,13 +6,16 @@ import {
 } from "react";
 
 import {
+  ALICA_INT_MAX,
   type AlicaProject,
   type ElementKind,
   type PlanDef,
   type Point2D,
+  dict,
   getElementBlackboard,
-  resolveElementKind,
-  transitionLabel,
+  ownGet,
+  ownSet,
+  resolveElementTarget,
 } from "./model.js";
 import { computeAutoLayout, snapPoint } from "./operations.js";
 
@@ -43,7 +46,9 @@ export interface PlanCanvasProps {
   onSelect: (sel: CanvasSelection) => void;
   onOpenPlan: (planName: string) => void;
   onMoveState: (stateName: string, pos: Point2D) => void;
-  onMoveEntryPoint: (taskKey: string, pos: Point2D) => void;
+  onMoveEntryPoint: (epKey: string, pos: Point2D) => void;
+  onDragStart?: () => void;
+  onDragEnd?: () => void;
 }
 
 const STATE_RADIUS = 20;
@@ -66,19 +71,19 @@ function childHasMappingError(
   inMap: PlanDef["states"][string]["children"][number]["in"],
   outMap: PlanDef["states"][string]["children"][number]["out"]
 ): boolean {
-  if (resolveElementKind(project, ref) === "unknown") return true;
+  if (resolveElementTarget(project, ref).kind === "unknown") return true;
   const childBb = getElementBlackboard(project, ref);
   for (const [childKey, mapping] of Object.entries(inMap)) {
-    const targetDef = childBb[childKey];
+    const targetDef = ownGet(childBb, childKey);
     if (!targetDef) return true;
     if (mapping.kind === "key" && mapping.key) {
-      const parentDef = plan.blackboard[mapping.key];
+      const parentDef = ownGet(plan.blackboard, mapping.key);
       if (!parentDef || parentDef.type !== targetDef.type) return true;
     }
   }
   for (const [parentKey, childKey] of Object.entries(outMap)) {
-    const parentDef = plan.blackboard[parentKey];
-    const targetDef = childBb[childKey];
+    const parentDef = ownGet(plan.blackboard, parentKey);
+    const targetDef = ownGet(childBb, childKey);
     if (!parentDef || !targetDef || parentDef.type !== targetDef.type)
       return true;
   }
@@ -97,8 +102,11 @@ export function PlanCanvas({
   onOpenPlan,
   onMoveState,
   onMoveEntryPoint,
+  onDragStart,
+  onDragEnd,
 }: PlanCanvasProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const isDraggingRef = useRef(false);
   const [dragState, setDragState] = useState<{
     kind: "state" | "entryPoint";
     key: string;
@@ -108,20 +116,26 @@ export function PlanCanvas({
 
   const layout = useMemo(() => {
     const computed = computeAutoLayout(plan);
-    const stored = project.layout[plan.name];
+    const stored = ownGet(project.layout, plan.name);
     if (!stored) return computed;
-    return {
-      entryPoints: { ...computed.entryPoints, ...stored.entryPoints },
-      states: { ...computed.states, ...stored.states },
-    };
+    const entryPoints = dict<Point2D>();
+    for (const [k, pt] of Object.entries(computed.entryPoints))
+      ownSet(entryPoints, k, pt);
+    for (const [k, pt] of Object.entries(stored.entryPoints))
+      ownSet(entryPoints, k, pt);
+    const states = dict<Point2D>();
+    for (const [k, pt] of Object.entries(computed.states))
+      ownSet(states, k, pt);
+    for (const [k, pt] of Object.entries(stored.states)) ownSet(states, k, pt);
+    return { entryPoints, states };
   }, [plan, project.layout]);
 
-  // Map transition label -> synchronisation name for orange sync bars
-  const syncByTransition = useMemo(() => {
+  // Map transition ID -> synchronisation name for orange sync bars (parallel-edge safe!)
+  const syncByTransitionId = useMemo(() => {
     const map = new Map<string, string>();
     for (const sync of Object.values(plan.synchronisations)) {
-      for (const label of sync.transitions) {
-        map.set(label, sync.name);
+      for (const trId of sync.transitionIds) {
+        map.set(trId, sync.name);
       }
     }
     return map;
@@ -146,7 +160,7 @@ export function PlanCanvas({
       if (pos.y + 80 > maxY) maxY = pos.y + 80;
     }
     for (const [stName, pos] of Object.entries(layout.states)) {
-      const childCount = plan.states[stName]?.children.length ?? 0;
+      const childCount = ownGet(plan.states, stName)?.children.length ?? 0;
       const bottom =
         pos.y + STATE_RADIUS + 40 + childCount * (CHILD_HEIGHT + CHILD_GAP);
       if (pos.x + 160 > maxX) maxX = pos.x + 160;
@@ -174,6 +188,8 @@ export function PlanCanvas({
     if (readOnly || lockLayout) return;
     e.stopPropagation();
     const pt = toSvgCoords(e);
+    isDraggingRef.current = true;
+    onDragStart?.();
     setDragState({
       kind,
       key,
@@ -198,13 +214,17 @@ export function PlanCanvas({
   }
 
   function endDrag() {
-    if (dragState) setDragState(null);
+    if (isDraggingRef.current || dragState) {
+      isDraggingRef.current = false;
+      setDragState(null);
+      onDragEnd?.();
+    }
   }
 
   const transitionsByPair = useMemo(() => {
     const groups = new Map<string, string[]>();
     for (const tr of plan.transitions) {
-      const key = `${tr.from}->${tr.to}`;
+      const key = `${tr.from}\0${tr.to}`;
       const list = groups.get(key) ?? [];
       list.push(tr.id);
       groups.set(key, list);
@@ -296,16 +316,15 @@ export function PlanCanvas({
 
         {/* Entry point -> initial state wires */}
         {plan.entryPoints.map((ep, idx) => {
-          const epKey = ep.task || `ep_${idx}`;
-          const epPos = layout.entryPoints[epKey] ?? {
+          const epPos = ownGet(layout.entryPoints, ep.key) ?? {
             x: 80,
             y: 100 + idx * 140,
           };
-          const stPos = layout.states[ep.state];
+          const stPos = ownGet(layout.states, ep.state);
           if (!stPos) return null;
           return (
             <line
-              key={`ep-wire-${idx}`}
+              key={`ep-wire-${ep.key}`}
               x1={epPos.x + 62}
               y1={epPos.y}
               x2={stPos.x - STATE_RADIUS - 3}
@@ -320,8 +339,8 @@ export function PlanCanvas({
 
         {/* Transitions connecting state circle to state circle */}
         {plan.transitions.map((tr) => {
-          const fromPos = layout.states[tr.from];
-          const toPos = layout.states[tr.to];
+          const fromPos = ownGet(layout.states, tr.from);
+          const toPos = ownGet(layout.states, tr.to);
           if (!fromPos || !toPos) return null;
 
           const isSelected =
@@ -329,10 +348,10 @@ export function PlanCanvas({
             selection.planName === plan.name &&
             selection.transitionId === tr.id;
 
-          const samePair = transitionsByPair.get(`${tr.from}->${tr.to}`) ?? [];
+          const samePair = transitionsByPair.get(`${tr.from}\0${tr.to}`) ?? [];
           const pairIndex = Math.max(0, samePair.indexOf(tr.id));
           const hasReverse =
-            (transitionsByPair.get(`${tr.to}->${tr.from}`)?.length ?? 0) > 0;
+            (transitionsByPair.get(`${tr.to}\0${tr.from}`)?.length ?? 0) > 0;
           const dx = toPos.x - fromPos.x;
           const dy = toPos.y - fromPos.y;
           const dist = Math.hypot(dx, dy) || 1;
@@ -378,7 +397,7 @@ export function PlanCanvas({
           const badgeLabel =
             inCount > 0 ? `${labelText} ⇢${inCount}` : labelText;
           const badgeWidth = Math.max(66, badgeLabel.length * 6.5 + 16);
-          const syncName = syncByTransition.get(transitionLabel(tr));
+          const syncName = syncByTransitionId.get(tr.id);
 
           return (
             <g
@@ -451,14 +470,13 @@ export function PlanCanvas({
           );
         })}
 
-        {/* Entry points (sky pills) */}
+        {/* Entry points (sky pills), keyed by occurrence-qualified ep.key */}
         {plan.entryPoints.map((ep, idx) => {
-          const epKey = ep.task || `ep_${idx}`;
-          const pos = layout.entryPoints[epKey] ?? {
+          const pos = ownGet(layout.entryPoints, ep.key) ?? {
             x: 80,
             y: 100 + idx * 140,
           };
-          const maxLabel = ep.max >= 2147483647 ? "∞" : String(ep.max);
+          const maxLabel = ep.max >= ALICA_INT_MAX ? "∞" : String(ep.max);
           const text = `${ep.task} [${ep.min}..${maxLabel}]`;
           const isSelected =
             selection?.kind === "entryPoint" &&
@@ -467,10 +485,11 @@ export function PlanCanvas({
 
           return (
             <g
-              key={`ep-${idx}`}
+              key={`ep-${ep.key}`}
+              data-ep-key={ep.key}
               transform={`translate(${pos.x}, ${pos.y})`}
               className="ad-draggable"
-              onPointerDown={(e) => startDrag(e, "entryPoint", epKey, pos)}
+              onPointerDown={(e) => startDrag(e, "entryPoint", ep.key, pos)}
               onClick={(e) => {
                 e.stopPropagation();
                 onSelect({
@@ -506,7 +525,7 @@ export function PlanCanvas({
 
         {/* States (fixed circle + hanging child spine) */}
         {Object.values(plan.states).map((st) => {
-          const pos = layout.states[st.name] ?? { x: 300, y: 120 };
+          const pos = ownGet(layout.states, st.name) ?? { x: 300, y: 120 };
           const isSelected =
             selection?.kind === "state" &&
             selection.planName === plan.name &&
@@ -527,7 +546,6 @@ export function PlanCanvas({
 
           return (
             <g key={st.name} transform={`translate(${pos.x}, ${pos.y})`}>
-              {/* Hanging spine */}
               {spineHeight > 0 ? (
                 <line
                   x1={0}
@@ -539,7 +557,6 @@ export function PlanCanvas({
                 />
               ) : null}
 
-              {/* Live agent outline ring (never overrides fill!) */}
               {activeAgents.length > 0 ? (
                 <circle
                   cx={0}
@@ -552,7 +569,6 @@ export function PlanCanvas({
                 />
               ) : null}
 
-              {/* State circle */}
               <g
                 className="ad-draggable"
                 onPointerDown={(e) => startDrag(e, "state", st.name, pos)}
@@ -601,7 +617,6 @@ export function PlanCanvas({
                 ) : null}
               </g>
 
-              {/* Live agent badges */}
               {activeAgents.map((agent, aIdx) => (
                 <g
                   key={agent.agentId}
@@ -631,9 +646,9 @@ export function PlanCanvas({
                 </g>
               ))}
 
-              {/* Child rows hanging beneath state circle */}
               {st.children.map((child, cIdx) => {
-                const kind = resolveElementKind(project, child.ref);
+                const target = resolveElementTarget(project, child.ref);
+                const kind = target.kind;
                 const color = KIND_COLOR[kind];
                 const hasError = childHasMappingError(
                   project,
@@ -675,7 +690,7 @@ export function PlanCanvas({
                     onDoubleClick={(e) => {
                       e.stopPropagation();
                       if (kind === "plan") {
-                        onOpenPlan(child.ref);
+                        onOpenPlan(target.name);
                       }
                     }}
                   >

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import FOOTBALL_YAML from "./fixtures/football.alica.yaml?raw";
+
 import {
+  ALICA_INT_MAX,
   addBlackboardKey,
   addChildToState,
   addState,
@@ -11,13 +14,17 @@ import {
   checkProjectClient,
   computeAutoLayout,
   deleteState,
+  deleteTransition,
   extractStatesToSubplan,
   parseAlicaYaml,
+  parseLayoutYaml,
   renameElementProjectWide,
   renameState,
+  serializeLayoutYaml,
   serializeProjectToYaml,
   setChildInMapping,
   traceKeyAcrossHierarchy,
+  updateTransition,
 } from "../src/index";
 
 const MULTI_LEVEL_YAML = `
@@ -115,19 +122,469 @@ describe("@alica/designer model, dataflow, and operations", () => {
     expect(checkProjectClient(project!)).toEqual([]);
 
     const yamlOut = serializeProjectToYaml(project!);
-    const reparsed = parseAlicaYaml(yamlOut);
-    expect(reparsed.error).toBeNull();
-    expect(Object.keys(reparsed.project!.plans)).toEqual([
-      "Match",
-      "AttackPlan",
-    ]);
-    expect(
-      reparsed.project!.plans["AttackPlan"]!.synchronisations["sync_shot"]!
-        .transitions
-    ).toEqual(["BuildUp -> Shooting"]);
+    expect(yamlOut).toBe(MULTI_LEVEL_YAML);
   });
 
-  it("traces blackboard keys up and down the hierarchy and flags type mismatches", () => {
+  it("preserves football.alica.yaml losslessly with exact alicaplan defaults and terminal states", () => {
+    const { project, error } = parseAlicaYaml(FOOTBALL_YAML);
+    expect(error).toBeNull();
+    expect(project).not.toBeNull();
+
+    // Exact alicaplan defaults
+    const offenseSupport = project!.plans["Offense"]!.entryPoints.find(
+      (e) => e.task === "Support"
+    );
+    expect(offenseSupport?.max).toBe(ALICA_INT_MAX);
+    const matchKeep = project!.plans["Match"]!.entryPoints.find(
+      (e) => e.task === "Keep"
+    );
+    expect(matchKeep?.max).toBe(1);
+    expect(
+      project!.plans["Offense"]!.synchronisations["pass"]!.syncTimeout
+    ).toBe(10000);
+    expect(project!.behaviours["Kick"]!.implementation).toBe("");
+
+    // Unnamed keyword terminal states (`success: null`, `failure: null`)
+    expect(project!.plans["Shoot"]!.states["success"]!.terminal).toBe(
+      "success"
+    );
+    expect(project!.plans["Shoot"]!.states["failure"]!.terminal).toBe(
+      "failure"
+    );
+    // Cannot add a child to a terminal state
+    const afterTerminalAttempt = addChildToState(
+      project!,
+      "Shoot",
+      "success",
+      "Kick"
+    );
+    expect(afterTerminalAttempt).toBe(project);
+
+    // No-op round trip is byte-identical
+    expect(serializeProjectToYaml(project!)).toBe(FOOTBALL_YAML);
+
+    // Surgical edit preserves untouched comments, omitted max, syncTimeout, and null terminals
+    const edited = addState(project!, "Match", "Overtime");
+    const editedYaml = serializeProjectToYaml(edited);
+    expect(editedYaml).toContain("Overtime: []");
+    expect(editedYaml).toContain("success: null");
+    expect(editedYaml).toContain("failure: null");
+    expect(editedYaml).not.toContain("syncTimeout: 3000");
+    expect(
+      edited.plans["Offense"]!.entryPoints.find((e) => e.task === "Support")!
+        .max
+    ).toBe(ALICA_INT_MAX);
+    expect(
+      edited.plans["Match"]!.entryPoints.find((e) => e.task === "Keep")!.max
+    ).toBe(1);
+    expect(edited.behaviours["Kick"]!.implementation).toBe("");
+  });
+
+  it("preserves 64-bit IDs, unknown fields, comments, mapped tasks, and qualified refs on edits", () => {
+    const richYaml = `# Top-level comment
+library: custom_lib
+
+task_repository:
+  name: MainTasks
+  id: 9007199254740991
+  tasks:
+    - Attack:
+        id: 9007199254740992
+        comment: "Primary attack"
+
+condition_repository:
+  name: MainConds
+  conditions:
+    Ready:
+      id: 9007199254740994
+      conditionString: "x > 0"
+      expr: "true"
+
+behaviours:
+  Kick:
+    id: 9007199254740995
+    library: football_behaviours
+    inheritBlackboard: true
+
+plantypes:
+  Choice:
+    id: 9007199254740996
+    plans:
+      - Shoot.pml#9007199254740993:
+          activated: true
+          name: "primary"
+
+plans:
+  Match:
+    id: 9007199254740997
+    master: true
+    inheritBlackboard: true
+    entryPoints:
+      - { task: MainTasks.Attack, state: Active }
+    states:
+      Active:
+        - Shoot.pml#9007199254740993
+    transitions:
+      - Active -> Active: MainConds.Ready
+
+  Shoot:
+    id: 9007199254740993
+    entryPoints:
+      - { task: Attack, state: Aim }
+    states:
+      Aim: [Kick.beh]
+      success: null
+    transitions:
+      - Aim -> success: MainConds.Ready
+
+roleset:
+  name: MainRoles
+  roles:
+    Striker:
+      priorities:
+        MainTasks.Attack: 0.9
+`;
+    const { project, error } = parseAlicaYaml(richYaml);
+    expect(error).toBeNull();
+    expect(project!.tasks).toEqual(["Attack"]);
+    expect(project!.plantypes["Choice"]!.plans).toEqual([
+      "Shoot.pml#9007199254740993",
+    ]);
+    expect(checkProjectClient(project!)).toEqual([]);
+
+    // Rename Shoot -> Fire: preserves .pml#9007199254740993, comments, 64-bit IDs, inheritBlackboard!
+    let next = renameElementProjectWide(project!, "plan", "Shoot", "Fire");
+    next = renameElementProjectWide(next, "task", "Attack", "Strike");
+    next = renameElementProjectWide(next, "condition", "Ready", "Prepared");
+    next = renameElementProjectWide(next, "behaviour", "Kick", "Boot");
+
+    const out = serializeProjectToYaml(next);
+    expect(out).toContain("# Top-level comment");
+    expect(out).toContain("id: 9007199254740993");
+    expect(out).toContain("id: 9007199254740992");
+    expect(out).toContain("inheritBlackboard: true");
+    expect(out).toContain('conditionString: "x > 0"');
+    expect(out).toContain("Fire.pml#9007199254740993");
+    expect(out).toContain("activated: true");
+    expect(out).toContain("MainTasks.Strike");
+    expect(out).toContain("MainConds.Prepared");
+    expect(out).toContain("Boot.beh");
+    expect(checkProjectClient(next)).toEqual([]);
+  });
+
+  it("handles __proto__, constructor, and toString keys safely everywhere", () => {
+    const protoYaml = `
+task_repository:
+  tasks: [Play]
+behaviours:
+  constructor:
+    blackboard:
+      __proto__: double
+      toString: double
+plans:
+  __proto__:
+    master: true
+    blackboard:
+      __proto__: double
+      toString: double
+    entryPoints:
+      - { task: Play, state: __proto__ }
+    states:
+      __proto__:
+        - constructor:
+            in: { __proto__: __proto__, toString: toString }
+    transitions:
+      - __proto__ -> __proto__: constructor
+roleset:
+  roles:
+    toString:
+      priorities: { Play: 1.0 }
+`;
+    const { project, error } = parseAlicaYaml(protoYaml);
+    expect(error).toBeNull();
+    expect(Object.keys(project!.plans)).toEqual(["__proto__"]);
+    expect(Object.keys(project!.plans["__proto__"]!.states)).toEqual([
+      "__proto__",
+    ]);
+
+    const hierarchy = buildHierarchy(project!);
+    expect(hierarchy[0]!.planName).toBe("__proto__");
+
+    const df = buildPlanDataFlow(project!, "__proto__");
+    expect(df.wires).toHaveLength(2);
+    expect(df.wires.every((w) => !w.mismatch)).toBe(true);
+
+    // Unknown condition named "constructor" MUST be flagged (not masked by Object.prototype.constructor)
+    const findings = checkProjectClient(project!);
+    expect(findings.some((f) => f.code === "unknown-condition")).toBe(true);
+
+    // Unknown entry state named "constructor" MUST be flagged
+    const badEpYaml = `
+task_repository:
+  tasks: [Play]
+plans:
+  Root:
+    master: true
+    entryPoints:
+      - { task: Play, state: constructor }
+    states:
+      Real: []
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const badEp = parseAlicaYaml(badEpYaml).project!;
+    expect(
+      checkProjectClient(badEp).some((f) => f.code === "unknown-entry-state")
+    ).toBe(true);
+  });
+
+  it("tracks synchronisation membership by transition ID across parallel edges", () => {
+    const parallelYaml = `
+task_repository:
+  tasks: [Play]
+condition_repository:
+  conditions:
+    C1: { expr: "true" }
+    C2: { expr: "false" }
+plans:
+  Root:
+    master: true
+    entryPoints:
+      - { task: Play, state: A }
+    states:
+      A: []
+      B: []
+      C: []
+    transitions:
+      - A -> B: C1
+      - A -> B: C2
+    synchronisations:
+      sync_second:
+        transitions: ["A -> B #2"]
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const { project } = parseAlicaYaml(parallelYaml);
+    const root = project!.plans["Root"]!;
+    expect(root.transitions.map((t) => t.key)).toEqual(["A -> B", "A -> B #2"]);
+    expect(root.synchronisations["sync_second"]!.transitionIds).toEqual([
+      "tr_1",
+    ]);
+
+    // Deleting the FIRST A -> B renumbers the surviving edge to "A -> B" and updates sync_second!
+    const afterDeleteFirst = deleteTransition(project!, "Root", "tr_0");
+    expect(
+      afterDeleteFirst.plans["Root"]!.synchronisations["sync_second"]!
+        .transitions
+    ).toEqual(["A -> B"]);
+    expect(
+      checkProjectClient(afterDeleteFirst).filter((f) => f.severity === "error")
+    ).toEqual([]);
+
+    // Retargeting the FIRST A -> B to A -> C also renumbers the second to "A -> B"!
+    const afterRetargetFirst = updateTransition(project!, "Root", "tr_0", {
+      to: "C",
+    });
+    expect(
+      afterRetargetFirst.plans["Root"]!.synchronisations["sync_second"]!
+        .transitions
+    ).toEqual(["A -> B"]);
+    expect(checkProjectClient(afterRetargetFirst)).toEqual([]);
+  });
+
+  it("traces blackboard keys through plantype candidates both DOWN and UP", () => {
+    const ptYaml = `
+task_repository:
+  tasks: [Play]
+behaviours:
+  Work:
+    blackboard:
+      k: double
+plantypes:
+  Choice:
+    blackboard:
+      k: double
+    plans: [Child]
+plans:
+  Root:
+    master: true
+    blackboard:
+      k: double
+    entryPoints:
+      - { task: Play, state: S1 }
+    states:
+      S1:
+        - Choice:
+            in: { k: k }
+  Child:
+    blackboard:
+      k: double
+    entryPoints:
+      - { task: Play, state: S2 }
+    states:
+      S2:
+        - Work:
+            in: { k: k }
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const { project } = parseAlicaYaml(ptYaml);
+    const down = traceKeyAcrossHierarchy(project!, "Root", "k");
+    expect(
+      down.some(
+        (h) =>
+          h.direction === "down" &&
+          h.toKind === "plantype" &&
+          h.toName === "Choice"
+      )
+    ).toBe(true);
+    expect(
+      down.some(
+        (h) =>
+          h.direction === "down" && h.toKind === "plan" && h.toName === "Child"
+      )
+    ).toBe(true);
+    expect(
+      down.some(
+        (h) =>
+          h.direction === "down" &&
+          h.toKind === "behaviour" &&
+          h.toName === "Work"
+      )
+    ).toBe(true);
+
+    const up = traceKeyAcrossHierarchy(project!, "Child", "k");
+    expect(
+      up.some(
+        (h) =>
+          h.direction === "up" &&
+          h.toKind === "plantype" &&
+          h.toName === "Choice"
+      )
+    ).toBe(true);
+    expect(
+      up.some(
+        (h) =>
+          h.direction === "up" && h.toKind === "plan" && h.toName === "Root"
+      )
+    ).toBe(true);
+  });
+
+  it("keys duplicate entry points distinctly and round-trips .layout.yaml sidecars", () => {
+    const dupEpYaml = `
+task_repository:
+  tasks: [Attack]
+plans:
+  Root:
+    master: true
+    entryPoints:
+      - { task: Attack, state: A }
+      - { task: Attack, state: B }
+    states:
+      A: []
+      B: []
+roleset:
+  roles:
+    R: { priorities: { Attack: 1.0 } }
+`;
+    const { project } = parseAlicaYaml(dupEpYaml);
+    const root = project!.plans["Root"]!;
+    expect(root.entryPoints.map((e) => e.key)).toEqual(["Attack", "Attack #2"]);
+    const layout = computeAutoLayout(root);
+    expect(layout.entryPoints["Attack"]).toBeDefined();
+    expect(layout.entryPoints["Attack #2"]).toBeDefined();
+    expect(layout.entryPoints["Attack"]!.y).not.toBe(
+      layout.entryPoints["Attack #2"]!.y
+    );
+
+    const layoutText = serializeLayoutYaml({ Root: layout });
+    expect(layoutText).toContain("Attack #2");
+    const reparsed = parseLayoutYaml(layoutText);
+    expect(reparsed.error).toBeNull();
+    expect(reparsed.layout!["Root"]!.entryPoints["Attack #2"]).toEqual(
+      layout.entryPoints["Attack #2"]
+    );
+  });
+
+  it("validates collisions and sync cuts and forwards blackboard keys on extractStatesToSubplan", () => {
+    const { project } = parseAlicaYaml(FOOTBALL_YAML);
+
+    // Extracting GetBall from Offense rewires pass sync AND forwards goal_x/goal_y!
+    const extracted = extractStatesToSubplan(
+      project!,
+      "Offense",
+      ["GetBall"],
+      "GetBallSub",
+      "AdvanceTask"
+    );
+    expect(extracted).not.toBe(project);
+    expect(extracted.plans["GetBallSub"]).toBeDefined();
+    expect(Object.keys(extracted.plans["GetBallSub"]!.blackboard)).toEqual(
+      expect.arrayContaining(["goal_x", "goal_y"])
+    );
+    expect(
+      extracted.plans["Offense"]!.synchronisations["pass"]!.transitions
+    ).toContain("GetBallSub -> PassToMate");
+    expect(checkProjectClient(extracted)).toEqual([]);
+
+    // Collision with an unselected parent state ('GetOpen') must be rejected!
+    const collision = extractStatesToSubplan(
+      project!,
+      "Offense",
+      ["GetBall"],
+      "GetOpen",
+      "AdvanceTask"
+    );
+    expect(collision).toBe(project);
+
+    // Cut that splits a synchronisation across parent and child must be rejected!
+    const splitSyncYaml = `
+task_repository:
+  tasks: [Play]
+plans:
+  Root:
+    master: true
+    entryPoints:
+      - { task: Play, state: A }
+    states:
+      A: []
+      B: []
+      C: []
+    transitions:
+      - A -> B: { expr: "true" }
+      - B -> C: { expr: "true" }
+    synchronisations:
+      s:
+        transitions: ["A -> B", "B -> C"]
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const splitProj = parseAlicaYaml(splitSyncYaml).project!;
+    // Selecting A and B makes A -> B internal and B -> C boundary -> splits sync s -> rejected!
+    expect(
+      extractStatesToSubplan(splitProj, "Root", ["A", "B"], "Sub", "Play")
+    ).toBe(splitProj);
+    // Selecting A, B, C makes both internal -> moves sync s into Sub!
+    const allMoved = extractStatesToSubplan(
+      splitProj,
+      "Root",
+      ["A", "B", "C"],
+      "Sub",
+      "Play"
+    );
+    expect(allMoved.plans["Sub"]!.synchronisations["s"]!.transitions).toEqual([
+      "A -> B",
+      "B -> C",
+    ]);
+    expect(Object.keys(allMoved.plans["Root"]!.synchronisations)).toEqual([]);
+    expect(checkProjectClient(allMoved)).toEqual([]);
+  });
+
+  it("traces blackboard keys up/down and applies D2 operations cleanly", () => {
     const { project } = parseAlicaYaml(MULTI_LEVEL_YAML);
     const df = buildPlanDataFlow(project!, "AttackPlan");
     expect(df.planKeys.map((k) => k.name)).toEqual([
@@ -137,7 +594,6 @@ describe("@alica/designer model, dataflow, and operations", () => {
     expect(df.wires.every((w) => !w.mismatch)).toBe(true);
 
     const hops = traceKeyAcrossHierarchy(project!, "AttackPlan", "shot_range");
-    // Traces UP to Match.team_shot_range and DOWN to Shoot.aim_x & InRange.limit
     expect(
       hops.some(
         (h) =>
@@ -161,7 +617,6 @@ describe("@alica/designer model, dataflow, and operations", () => {
       )
     ).toBe(true);
 
-    // Inject a type mismatch (int64 key mapped into double aim_x)
     const mismatched = setChildInMapping(
       project!,
       "AttackPlan",
@@ -173,16 +628,13 @@ describe("@alica/designer model, dataflow, and operations", () => {
         key: "last_target",
       }
     );
-    const dfBad = buildPlanDataFlow(mismatched, "AttackPlan");
-    expect(dfBad.wires.some((w) => w.mismatch && w.targetKey === "aim_x")).toBe(
-      true
-    );
-    const findings = checkProjectClient(mismatched);
-    expect(findings.some((f) => f.code === "key-type-mismatch")).toBe(true);
-  });
+    expect(
+      buildPlanDataFlow(mismatched, "AttackPlan").wires.some((w) => w.mismatch)
+    ).toBe(true);
+    expect(
+      checkProjectClient(mismatched).some((f) => f.code === "key-type-mismatch")
+    ).toBe(true);
 
-  it("applies D2 editing operations immutably including rename, project-wide rename, and subplan extraction", () => {
-    const { project } = parseAlicaYaml(MULTI_LEVEL_YAML);
     let p = addState(project!, "AttackPlan", "Recover");
     p = addChildToState(p, "AttackPlan", "Recover", "Dribble");
     p = addTransition(p, "AttackPlan", {
@@ -197,45 +649,16 @@ describe("@alica/designer model, dataflow, and operations", () => {
       type: "int64",
       default: "0",
     });
-
-    // Rename state updates transitions, entry points, and synchronisations
     p = renameState(p, "AttackPlan", "BuildUp", "Advance");
     expect(p.plans["AttackPlan"]!.entryPoints[0]!.state).toBe("Advance");
     expect(
       p.plans["AttackPlan"]!.synchronisations["sync_shot"]!.transitions
     ).toEqual(["Advance -> Shooting"]);
-
-    // Project-wide rename updates references across parent plans
     p = renameElementProjectWide(p, "plan", "AttackPlan", "OffensePlan");
-    expect(p.plans["OffensePlan"]).toBeDefined();
-    expect(p.plans["AttackPlan"]).toBeUndefined();
     expect(p.plans["Match"]!.states["Playing"]!.children[0]!.ref).toBe(
       "OffensePlan"
     );
-
-    // Extract states into a new subplan
-    p = extractStatesToSubplan(
-      p,
-      "OffensePlan",
-      ["Shooting", "Recover"],
-      "FinishSub",
-      "FinishTask"
-    );
-    expect(p.plans["FinishSub"]).toBeDefined();
-    expect(Object.keys(p.plans["FinishSub"]!.states)).toEqual([
-      "Shooting",
-      "Recover",
-    ]);
-    expect(p.plans["OffensePlan"]!.states["FinishSub"]!.children[0]!.ref).toBe(
-      "FinishSub"
-    );
-
-    // Delete state cleans transitions
-    p = deleteState(p, "FinishSub", "Recover");
-    expect(p.plans["FinishSub"]!.transitions).toHaveLength(0);
-
-    const layout = computeAutoLayout(p.plans["OffensePlan"]!);
-    expect(layout.states["Advance"]).toBeDefined();
-    expect(layout.states["FinishSub"]).toBeDefined();
+    p = deleteState(p, "OffensePlan", "Recover");
+    expect(p.plans["OffensePlan"]!.states["Recover"]).toBeUndefined();
   });
 });

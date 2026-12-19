@@ -60,49 +60,154 @@ describe("PlanDesigner component", () => {
     const onChange = vi.fn();
     render(<PlanDesigner yaml={SAMPLE_YAML} onChangeYaml={onChange} />);
 
-    // Renders master plan canvas and hierarchy tree
     expect(
       screen.getByRole("img", { name: "Plan canvas for Match" })
     ).toBeTruthy();
 
-    // Navigate into child plan AttackPlan via hierarchy sidebar
     fireEvent.click(screen.getAllByRole("button", { name: "AttackPlan" })[0]!);
     expect(
       screen.getByRole("img", { name: "Plan canvas for AttackPlan" })
     ).toBeTruthy();
 
-    // Add a new state in inspector -> emits YAML update and enables Undo
     const stateInput = screen.getByPlaceholderText("State name");
     fireEvent.change(stateInput, { target: { value: "Celebrate" } });
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     expect(onChange).toHaveBeenCalled();
     expect(onChange.mock.calls.at(-1)?.[0]).toContain("Celebrate");
 
-    // Undo removes the added state; Redo puts it back
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(onChange.mock.calls.at(-1)?.[0]).not.toContain("Celebrate");
     fireEvent.click(screen.getByRole("button", { name: "Redo" }));
     expect(onChange.mock.calls.at(-1)?.[0]).toContain("Celebrate");
 
-    // Switch to Data flow tab and trace shot_range
     fireEvent.click(screen.getByRole("tab", { name: "Data flow" }));
     fireEvent.click(screen.getByRole("button", { name: /shot_range/ }));
     expect(screen.getByText(/Key Trace:/)).toBeTruthy();
     expect(screen.getByText(/CloseEnough\.dist \(condition\)/)).toBeTruthy();
 
-    // Clicking the unreachable-state warning switches back to Canvas and selects Celebrate
     fireEvent.click(screen.getByRole("button", { name: /unreachable-state/ }));
     expect(screen.getByText("State: Celebrate")).toBeTruthy();
 
-    // Switch to Roles tab
     fireEvent.click(screen.getByRole("tab", { name: "Roles" }));
     expect(screen.getByText("Striker")).toBeTruthy();
 
-    // Switch to YAML tab
     fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
     const textarea = screen.getByLabelText(
       "ALICA YAML source"
     ) as HTMLTextAreaElement;
     expect(textarea.value).toContain("Celebrate");
+  });
+
+  it("keeps YAML and visual edits in one history and never clobbers invalid YAML", () => {
+    const onChange = vi.fn();
+    render(<PlanDesigner yaml={SAMPLE_YAML} onChangeYaml={onChange} />);
+
+    // Add state -> Undo -> edit YAML -> Redo must be disabled!
+    fireEvent.change(screen.getByPlaceholderText("State name"), {
+      target: { value: "TempState" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(
+      (screen.getByRole("button", { name: "Redo" }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+
+    fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+    const textarea = screen.getByLabelText(
+      "ALICA YAML source"
+    ) as HTMLTextAreaElement;
+    const editedYaml = SAMPLE_YAML.replace("Playing:", "ActivePlay:").replace(
+      "state: Playing",
+      "state: ActivePlay"
+    );
+    fireEvent.change(textarea, { target: { value: editedYaml } });
+
+    // Redo is cleared by YAML edit
+    expect(
+      (screen.getByRole("button", { name: "Redo" }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+
+    // Type invalid YAML -> switches to Canvas show parse banner and disable visual mutations
+    fireEvent.change(textarea, { target: { value: "plans: [" } });
+    expect(screen.getByText(/yaml-parse/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "Canvas" }));
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Visual editing paused"
+    );
+    expect(screen.queryByPlaceholderText("State name")).toBeNull();
+
+    // Undo restores valid YAML AND clears parse error
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/yaml-parse/)).toBeNull();
+    expect(onChange.mock.calls.at(-1)?.[0]).toContain("ActivePlay");
+  });
+
+  it("persists layout changes via onChangeLayoutYaml with Undo/Redo and hides Auto-arrange in readOnly", () => {
+    const onChangeLayout = vi.fn();
+    const { rerender } = render(
+      <PlanDesigner yaml={SAMPLE_YAML} onChangeLayoutYaml={onChangeLayout} />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Auto-arrange" }));
+    expect(onChangeLayout).toHaveBeenCalledTimes(1);
+    expect(onChangeLayout.mock.calls[0]?.[0]).toContain("Match:");
+    expect(onChangeLayout.mock.calls[0]?.[0]).toContain("Playing:");
+
+    // Undo reverts layout
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(onChangeLayout).toHaveBeenCalledTimes(2);
+    expect(onChangeLayout.mock.calls[1]?.[0]).toBe("");
+
+    // readOnly hides Auto-arrange and Undo/Redo
+    rerender(
+      <PlanDesigner
+        yaml={SAMPLE_YAML}
+        readOnly
+        onChangeLayoutYaml={onChangeLayout}
+      />
+    );
+    expect(screen.queryByRole("button", { name: "Auto-arrange" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("renders distinct duplicate entry points and marks only the synced parallel edge", () => {
+    const yaml = `
+task_repository:
+  tasks: [Attack]
+condition_repository:
+  conditions:
+    C1: { expr: "true" }
+    C2: { expr: "false" }
+plans:
+  Root:
+    master: true
+    entryPoints:
+      - { task: Attack, state: A }
+      - { task: Attack, state: B }
+    states:
+      A: []
+      B: []
+    transitions:
+      - A -> B: C1
+      - A -> B: C2
+    synchronisations:
+      sync_two:
+        transitions: ["A -> B #2"]
+roleset:
+  roles:
+    R: { priorities: { Attack: 1.0 } }
+`;
+    const { container } = render(<PlanDesigner yaml={yaml} />);
+    const epNodes = container.querySelectorAll("[data-ep-key]");
+    expect(
+      Array.from(epNodes).map((n) => n.getAttribute("data-ep-key"))
+    ).toEqual(["Attack", "Attack #2"]);
+    const syncTexts = Array.from(container.querySelectorAll("text")).filter(
+      (t) => t.textContent === "sync_two"
+    );
+    expect(syncTexts).toHaveLength(1);
   });
 });

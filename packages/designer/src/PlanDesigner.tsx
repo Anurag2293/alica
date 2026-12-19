@@ -2,14 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DataFlowView } from "./DataFlowView.js";
 import {
+  ALICA_INT_MAX,
   type AlicaProject,
   type DesignerFinding,
   type HierarchyNode,
   buildHierarchy,
   buildUsageIndex,
   checkProjectClient,
+  dict,
   getElementBlackboard,
+  ownGet,
+  ownHas,
   parseAlicaYaml,
+  parseLayoutYaml,
+  resolveCondition,
+  resolveElementTarget,
+  serializeLayoutYaml,
   serializeProjectToYaml,
 } from "./model.js";
 import {
@@ -42,24 +50,37 @@ import { RolesView } from "./RolesView.js";
 
 export interface PlanDesignerProps {
   yaml: string;
+  layoutYaml?: string;
   readOnly?: boolean;
   externalFindings?: DesignerFinding[];
   liveAgents?: LiveAgentHighlight[];
   onChangeYaml?: (nextYaml: string) => void;
+  onChangeLayoutYaml?: (nextLayoutYaml: string) => void;
 }
 
 type DesignerTab = "canvas" | "dataflow" | "roles" | "yaml";
+
+interface HistoryEntry {
+  yaml: string;
+  layoutYaml: string;
+}
 
 const MAX_HISTORY = 50;
 
 export function PlanDesigner({
   yaml,
+  layoutYaml,
   readOnly = false,
   externalFindings = [],
   liveAgents = [],
   onChangeYaml,
+  onChangeLayoutYaml,
 }: PlanDesignerProps) {
-  const initialParsed = useMemo(() => parseAlicaYaml(yaml), [yaml]);
+  const initialLayoutText = layoutYaml ?? "";
+  const initialParsed = useMemo(
+    () => parseAlicaYaml(yaml, initialLayoutText),
+    [yaml, initialLayoutText]
+  );
   const [project, setProject] = useState<AlicaProject | null>(
     initialParsed.project
   );
@@ -67,26 +88,53 @@ export function PlanDesigner({
     initialParsed.error
   );
   const [rawYaml, setRawYaml] = useState<string>(yaml);
-  const [undoStack, setUndoStack] = useState<AlicaProject[]>([]);
-  const [redoStack, setRedoStack] = useState<AlicaProject[]>([]);
+  const [rawLayoutYaml, setRawLayoutYaml] = useState<string>(initialLayoutText);
+  const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
+
   const lastPropYamlRef = useRef<string>(yaml);
+  const lastPropLayoutRef = useRef<string | undefined>(layoutYaml);
   const rawYamlRef = useRef<string>(yaml);
   rawYamlRef.current = rawYaml;
+  const rawLayoutYamlRef = useRef<string>(initialLayoutText);
+  rawLayoutYamlRef.current = rawLayoutYaml;
+  const projectRef = useRef<AlicaProject | null>(project);
+  projectRef.current = project;
+  const dragStartRef = useRef<HistoryEntry | null>(null);
 
-  // Sync only when the external `yaml` prop itself changes to a value different from our current text.
+  // Sync only when external `yaml` prop changes to a value different from our current text.
   useEffect(() => {
     if (yaml === lastPropYamlRef.current) return;
     lastPropYamlRef.current = yaml;
     if (yaml === rawYamlRef.current) return;
-    const parsed = parseAlicaYaml(yaml);
+    const currentLayoutText = rawLayoutYamlRef.current;
+    const parsed = parseAlicaYaml(yaml, currentLayoutText || undefined);
     setRawYaml(yaml);
     setParseError(parsed.error);
     if (parsed.project) {
+      if (!currentLayoutText && projectRef.current) {
+        parsed.project.layout = projectRef.current.layout;
+      }
       setProject(parsed.project);
       setUndoStack([]);
       setRedoStack([]);
     }
   }, [yaml]);
+
+  // Sync external `layoutYaml` prop updates when provided.
+  useEffect(() => {
+    if (layoutYaml === lastPropLayoutRef.current) return;
+    lastPropLayoutRef.current = layoutYaml;
+    const nextText = layoutYaml ?? "";
+    if (nextText === rawLayoutYamlRef.current) return;
+    setRawLayoutYaml(nextText);
+    const parsed = parseLayoutYaml(nextText);
+    if (parsed.layout && projectRef.current) {
+      setProject({ ...projectRef.current, layout: parsed.layout });
+      setUndoStack([]);
+      setRedoStack([]);
+    }
+  }, [layoutYaml]);
 
   const [tab, setTab] = useState<DesignerTab>("canvas");
   const [breadcrumb, setBreadcrumb] = useState<string[]>([]);
@@ -104,13 +152,17 @@ export function PlanDesigner({
   const [newKeyType, setNewKeyType] = useState("double");
   const [renameDraft, setRenameDraft] = useState("");
 
+  const canMutateGraph = !readOnly && parseError === null;
+
   const hierarchy = useMemo(
     () => (project ? buildHierarchy(project) : []),
     [project]
   );
   const usage = useMemo(
     () =>
-      project ? buildUsageIndex(project) : { planUseCount: {}, usedIn: {} },
+      project
+        ? buildUsageIndex(project)
+        : { planUseCount: dict<number>(), usedIn: dict<string[]>() },
     [project]
   );
 
@@ -123,11 +175,11 @@ export function PlanDesigner({
   const activePlanName = useMemo(() => {
     if (!project) return "";
     const top = breadcrumb[breadcrumb.length - 1];
-    if (top && project.plans[top]) return top;
+    if (top && ownHas(project.plans, top)) return top;
     return defaultPlanName;
   }, [project, breadcrumb, defaultPlanName]);
 
-  const activePlan = project?.plans[activePlanName] ?? null;
+  const activePlan = ownGet(project?.plans, activePlanName) ?? null;
 
   const clientFindings = useMemo(
     () => (project ? checkProjectClient(project) : []),
@@ -142,47 +194,144 @@ export function PlanDesigner({
     return list;
   }, [parseError, clientFindings, externalFindings]);
 
+  const restoreHistoryEntry = useCallback(
+    (entry: HistoryEntry) => {
+      const prevYaml = rawYamlRef.current;
+      const prevLayout = rawLayoutYamlRef.current;
+      setRawYaml(entry.yaml);
+      setRawLayoutYaml(entry.layoutYaml);
+      const parsed = parseAlicaYaml(entry.yaml, entry.layoutYaml || undefined);
+      setParseError(parsed.error);
+      if (parsed.project) {
+        setProject(parsed.project);
+      }
+      if (entry.yaml !== prevYaml) {
+        onChangeYaml?.(entry.yaml);
+      }
+      if (entry.layoutYaml !== prevLayout) {
+        onChangeLayoutYaml?.(entry.layoutYaml);
+      }
+    },
+    [onChangeYaml, onChangeLayoutYaml]
+  );
+
   const commitProject = useCallback(
     (next: AlicaProject, recordUndo = true) => {
-      if (readOnly || !project) return;
+      if (!canMutateGraph || !project || next === project) return;
+      const currentEntry: HistoryEntry = {
+        yaml: rawYamlRef.current,
+        layoutYaml: rawLayoutYamlRef.current,
+      };
+      const nextYaml = serializeProjectToYaml(next);
+      const layoutChanged =
+        Object.keys(next.layout).length > 0 || currentEntry.layoutYaml !== "";
+      const nextLayoutYaml = layoutChanged
+        ? serializeLayoutYaml(next.layout, currentEntry.layoutYaml || undefined)
+        : currentEntry.layoutYaml;
+
+      if (
+        nextYaml === currentEntry.yaml &&
+        nextLayoutYaml === currentEntry.layoutYaml
+      ) {
+        setProject(next);
+        return;
+      }
+
       if (recordUndo) {
-        setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), project]);
+        setUndoStack((prev) => [
+          ...prev.slice(-(MAX_HISTORY - 1)),
+          currentEntry,
+        ]);
         setRedoStack([]);
       }
       setProject(next);
-      const serialized = serializeProjectToYaml(next);
-      setRawYaml(serialized);
+      setRawYaml(nextYaml);
+      setRawLayoutYaml(nextLayoutYaml);
       setParseError(null);
-      onChangeYaml?.(serialized);
+      if (nextYaml !== currentEntry.yaml) {
+        onChangeYaml?.(nextYaml);
+      }
+      if (nextLayoutYaml !== currentEntry.layoutYaml) {
+        onChangeLayoutYaml?.(nextLayoutYaml);
+      }
     },
-    [project, readOnly, onChangeYaml]
+    [project, canMutateGraph, onChangeYaml, onChangeLayoutYaml]
   );
 
+  const commitLayout = useCallback(
+    (next: AlicaProject) => {
+      if (!canMutateGraph || !project || next === project) return;
+      const currentEntry: HistoryEntry = {
+        yaml: rawYamlRef.current,
+        layoutYaml: rawLayoutYamlRef.current,
+      };
+      const nextLayoutYaml = serializeLayoutYaml(
+        next.layout,
+        currentEntry.layoutYaml || undefined
+      );
+      if (nextLayoutYaml === currentEntry.layoutYaml) {
+        setProject(next);
+        return;
+      }
+      setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), currentEntry]);
+      setRedoStack([]);
+      setProject(next);
+      setRawLayoutYaml(nextLayoutYaml);
+      onChangeLayoutYaml?.(nextLayoutYaml);
+    },
+    [project, canMutateGraph, onChangeLayoutYaml]
+  );
+
+  const handleDragStart = useCallback(() => {
+    if (!canMutateGraph) return;
+    dragStartRef.current = {
+      yaml: rawYamlRef.current,
+      layoutYaml: rawLayoutYamlRef.current,
+    };
+  }, [canMutateGraph]);
+
+  const handleDragEnd = useCallback(() => {
+    const start = dragStartRef.current;
+    dragStartRef.current = null;
+    if (!start || !canMutateGraph || !projectRef.current) return;
+    const nextLayoutYaml = serializeLayoutYaml(
+      projectRef.current.layout,
+      start.layoutYaml || undefined
+    );
+    if (nextLayoutYaml === start.layoutYaml) return;
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), start]);
+    setRedoStack([]);
+    setRawLayoutYaml(nextLayoutYaml);
+    onChangeLayoutYaml?.(nextLayoutYaml);
+  }, [canMutateGraph, onChangeLayoutYaml]);
+
   const handleUndo = useCallback(() => {
-    if (readOnly || !project || undoStack.length === 0) return;
+    if (readOnly || undoStack.length === 0) return;
     const previous = undoStack[undoStack.length - 1]!;
+    const current: HistoryEntry = {
+      yaml: rawYamlRef.current,
+      layoutYaml: rawLayoutYamlRef.current,
+    };
     setUndoStack((prev) => prev.slice(0, -1));
-    setRedoStack((prev) => [...prev, project]);
-    setProject(previous);
-    const serialized = serializeProjectToYaml(previous);
-    setRawYaml(serialized);
-    onChangeYaml?.(serialized);
-  }, [project, readOnly, undoStack, onChangeYaml]);
+    setRedoStack((prev) => [...prev, current]);
+    restoreHistoryEntry(previous);
+  }, [readOnly, undoStack, restoreHistoryEntry]);
 
   const handleRedo = useCallback(() => {
-    if (readOnly || !project || redoStack.length === 0) return;
+    if (readOnly || redoStack.length === 0) return;
     const restored = redoStack[redoStack.length - 1]!;
+    const current: HistoryEntry = {
+      yaml: rawYamlRef.current,
+      layoutYaml: rawLayoutYamlRef.current,
+    };
     setRedoStack((prev) => prev.slice(0, -1));
-    setUndoStack((prev) => [...prev, project]);
-    setProject(restored);
-    const serialized = serializeProjectToYaml(restored);
-    setRawYaml(serialized);
-    onChangeYaml?.(serialized);
-  }, [project, readOnly, redoStack, onChangeYaml]);
+    setUndoStack((prev) => [...prev, current]);
+    restoreHistoryEntry(restored);
+  }, [readOnly, redoStack, restoreHistoryEntry]);
 
   const openPlan = useCallback(
     (planName: string, resetPath?: string[]) => {
-      if (!project || !project.plans[planName]) return;
+      if (!project || !ownHas(project.plans, planName)) return;
       setBreadcrumb((prev) => {
         if (resetPath) return resetPath;
         const existingIdx = prev.indexOf(planName);
@@ -198,17 +347,33 @@ export function PlanDesigner({
 
   const handleRawYamlChange = useCallback(
     (nextText: string) => {
+      if (readOnly) return;
+      const currentEntry: HistoryEntry = {
+        yaml: rawYamlRef.current,
+        layoutYaml: rawLayoutYamlRef.current,
+      };
+      if (nextText !== currentEntry.yaml) {
+        setUndoStack((prev) => [
+          ...prev.slice(-(MAX_HISTORY - 1)),
+          currentEntry,
+        ]);
+        setRedoStack([]);
+      }
       setRawYaml(nextText);
       onChangeYaml?.(nextText);
-      const parsed = parseAlicaYaml(nextText);
+      const parsed = parseAlicaYaml(
+        nextText,
+        currentEntry.layoutYaml || undefined
+      );
       setParseError(parsed.error);
       if (parsed.project) {
-        setProject((prev) =>
-          prev ? { ...parsed.project!, layout: prev.layout } : parsed.project
-        );
+        if (!currentEntry.layoutYaml && projectRef.current) {
+          parsed.project.layout = projectRef.current.layout;
+        }
+        setProject(parsed.project);
       }
     },
-    [onChangeYaml]
+    [readOnly, onChangeYaml]
   );
 
   const renderHierarchyNode = (node: HierarchyNode) => {
@@ -241,14 +406,14 @@ export function PlanDesigner({
     activePlan &&
     selection?.kind === "state" &&
     selection.planName === activePlan.name
-      ? activePlan.states[selection.stateName] ?? null
+      ? ownGet(activePlan.states, selection.stateName) ?? null
       : null;
 
   const selectedChild =
     activePlan &&
     selection?.kind === "child" &&
     selection.planName === activePlan.name
-      ? activePlan.states[selection.stateName]?.children[
+      ? ownGet(activePlan.states, selection.stateName)?.children[
           selection.childIndex
         ] ?? null
       : null;
@@ -270,6 +435,15 @@ export function PlanDesigner({
 
   const crumbs =
     breadcrumb.length > 0 ? breadcrumb : activePlanName ? [activePlanName] : [];
+
+  const selectedChildTarget =
+    project && selectedChild
+      ? resolveElementTarget(project, selectedChild.ref)
+      : null;
+  const selectedTransitionCond =
+    project && selectedTransition?.condition
+      ? resolveCondition(project, selectedTransition.condition)
+      : undefined;
 
   return (
     <div className="ad-root">
@@ -334,13 +508,14 @@ export function PlanDesigner({
               </button>
             </>
           ) : null}
-          {tab === "canvas" && activePlan && project ? (
+          {tab === "canvas" && activePlan && project && !readOnly ? (
             <>
               <button
                 type="button"
                 className="ad-btn"
+                disabled={!canMutateGraph}
                 onClick={() =>
-                  setProject(autoArrangePlan(project, activePlan.name))
+                  commitLayout(autoArrangePlan(project, activePlan.name))
                 }
               >
                 Auto-arrange
@@ -366,6 +541,13 @@ export function PlanDesigner({
         </div>
       </div>
 
+      {parseError && tab !== "yaml" ? (
+        <div className="ad-parse-banner" role="alert">
+          Visual editing paused while YAML has a parse error ({parseError}). Fix
+          it in the YAML tab or click Undo.
+        </div>
+      ) : null}
+
       {/* Main 3-pane body */}
       <div className="ad-workspace">
         {/* Left pane: Hierarchy + Library */}
@@ -390,7 +572,8 @@ export function PlanDesigner({
                 </div>
                 <ul className="ad-lib-list">
                   {Object.keys(project.behaviours).map((bName) => {
-                    const uses = usage.usedIn[`element:${bName}`]?.length ?? 0;
+                    const uses =
+                      ownGet(usage.usedIn, `element:${bName}`)?.length ?? 0;
                     return (
                       <li key={bName} className="ad-lib-item">
                         <span className="ad-dot ad-dot-behaviour" />
@@ -398,7 +581,7 @@ export function PlanDesigner({
                           {bName}
                         </span>
                         <span className="ad-count-badge">{uses}</span>
-                        {!readOnly &&
+                        {canMutateGraph &&
                         selectedState &&
                         !selectedState.terminal &&
                         activePlan ? (
@@ -441,7 +624,7 @@ export function PlanDesigner({
                       >
                         {pName}
                       </button>
-                      {!readOnly &&
+                      {canMutateGraph &&
                       selectedState &&
                       !selectedState.terminal &&
                       activePlan &&
@@ -479,7 +662,8 @@ export function PlanDesigner({
                       <span className="ad-dot ad-dot-cond" />
                       <span className="ad-lib-name">{cName}</span>
                       <span className="ad-count-badge">
-                        {usage.usedIn[`condition:${cName}`]?.length ?? 0}
+                        {ownGet(usage.usedIn, `condition:${cName}`)?.length ??
+                          0}
                       </span>
                     </li>
                   ))}
@@ -513,25 +697,31 @@ export function PlanDesigner({
               project={project}
               plan={activePlan}
               selection={selection}
-              readOnly={readOnly}
+              readOnly={!canMutateGraph}
               snapToGrid={snapToGrid}
               lockLayout={lockLayout}
               liveAgents={liveAgents}
               onSelect={setSelection}
               onOpenPlan={(name) => openPlan(name)}
+              onDragStart={handleDragStart}
+              onDragEnd={handleDragEnd}
               onMoveState={(stateName, pos) =>
-                setProject((prev) =>
-                  prev
+                setProject((prev) => {
+                  const next = prev
                     ? moveStateNode(prev, activePlan.name, stateName, pos)
-                    : prev
-                )
+                    : prev;
+                  projectRef.current = next;
+                  return next;
+                })
               }
-              onMoveEntryPoint={(taskKey, pos) =>
-                setProject((prev) =>
-                  prev
-                    ? moveEntryPointNode(prev, activePlan.name, taskKey, pos)
-                    : prev
-                )
+              onMoveEntryPoint={(epKey, pos) =>
+                setProject((prev) => {
+                  const next = prev
+                    ? moveEntryPointNode(prev, activePlan.name, epKey, pos)
+                    : prev;
+                  projectRef.current = next;
+                  return next;
+                })
               }
             />
           ) : tab === "dataflow" ? (
@@ -547,7 +737,7 @@ export function PlanDesigner({
             <RolesView
               project={project}
               currentPlanName={activePlan.name}
-              readOnly={readOnly}
+              readOnly={!canMutateGraph}
               onUpdatePriority={(roleName, taskName, prio) =>
                 commitProject(
                   updateRolePriority(project, roleName, taskName, prio)
@@ -573,7 +763,7 @@ export function PlanDesigner({
                 </div>
               ) : null}
 
-              {!readOnly ? (
+              {canMutateGraph ? (
                 <div className="ad-insp-group">
                   <label className="ad-small">Rename state</label>
                   <div className="ad-row">
@@ -589,19 +779,20 @@ export function PlanDesigner({
                       onClick={() => {
                         if (!renameDraft.trim()) return;
                         const nextName = renameDraft.trim();
-                        commitProject(
-                          renameState(
-                            project,
-                            activePlan.name,
-                            selectedState.name,
-                            nextName
-                          )
+                        const updated = renameState(
+                          project,
+                          activePlan.name,
+                          selectedState.name,
+                          nextName
                         );
-                        setSelection({
-                          kind: "state",
-                          planName: activePlan.name,
-                          stateName: nextName,
-                        });
+                        if (updated !== project) {
+                          commitProject(updated);
+                          setSelection({
+                            kind: "state",
+                            planName: activePlan.name,
+                            stateName: nextName,
+                          });
+                        }
                         setRenameDraft("");
                       }}
                     >
@@ -635,7 +826,7 @@ export function PlanDesigner({
                         >
                           {c.ref}
                         </button>
-                        {!readOnly ? (
+                        {canMutateGraph ? (
                           <button
                             type="button"
                             className="ad-mini-btn"
@@ -659,7 +850,7 @@ export function PlanDesigner({
                 )}
               </div>
 
-              {!readOnly ? (
+              {canMutateGraph ? (
                 <div className="ad-insp-group">
                   <div className="ad-lib-label">
                     Add transition from {selectedState.name}
@@ -687,7 +878,9 @@ export function PlanDesigner({
                     disabled={!newTrTo || !newTrCond.trim()}
                     onClick={() => {
                       const condText = newTrCond.trim();
-                      const isKnownCond = Boolean(project.conditions[condText]);
+                      const isKnownCond = Boolean(
+                        resolveCondition(project, condText)
+                      );
                       commitProject(
                         addTransition(project, activePlan.name, {
                           from: selectedState.name,
@@ -695,8 +888,8 @@ export function PlanDesigner({
                           ...(isKnownCond
                             ? { condition: condText }
                             : { expr: condText }),
-                          in: {},
-                          out: {},
+                          in: dict(),
+                          out: dict(),
                         })
                       );
                       setNewTrCond("");
@@ -707,7 +900,7 @@ export function PlanDesigner({
                 </div>
               ) : null}
 
-              {!readOnly ? (
+              {canMutateGraph ? (
                 <button
                   type="button"
                   className="ad-btn ad-btn-danger"
@@ -728,11 +921,11 @@ export function PlanDesigner({
               <p className="ad-muted ad-small">
                 In state {selection.stateName}
               </p>
-              {project.plans[selectedChild.ref] ? (
+              {selectedChildTarget?.kind === "plan" ? (
                 <button
                   type="button"
                   className="ad-btn"
-                  onClick={() => openPlan(selectedChild.ref)}
+                  onClick={() => openPlan(selectedChildTarget.name)}
                 >
                   Open child plan
                 </button>
@@ -743,7 +936,7 @@ export function PlanDesigner({
                 {Object.values(
                   getElementBlackboard(project, selectedChild.ref)
                 ).map((ck) => {
-                  const current = selectedChild.in[ck.name];
+                  const current = ownGet(selectedChild.in, ck.name);
                   const compatibleParentKeys = Object.values(
                     activePlan.blackboard
                   ).filter((pk) => pk.type === ck.type);
@@ -752,7 +945,7 @@ export function PlanDesigner({
                       <span className="ad-mono ad-small">
                         {ck.name} ({ck.type})
                       </span>
-                      {readOnly ? (
+                      {!canMutateGraph ? (
                         <span className="ad-mono ad-small">
                           {current
                             ? current.kind === "value"
@@ -823,7 +1016,7 @@ export function PlanDesigner({
                       <span className="ad-mono ad-small">
                         {parentKey} ⇠ {childKey}
                       </span>
-                      {!readOnly ? (
+                      {canMutateGraph ? (
                         <button
                           type="button"
                           className="ad-mini-btn"
@@ -857,9 +1050,9 @@ export function PlanDesigner({
                 <div className="ad-insp-group">
                   <div className="ad-lib-label">Condition</div>
                   <div className="ad-mono">{selectedTransition.condition}</div>
-                  {project.conditions[selectedTransition.condition]?.expr ? (
+                  {selectedTransitionCond?.expr ? (
                     <code className="ad-expr-box">
-                      {project.conditions[selectedTransition.condition]!.expr}
+                      {selectedTransitionCond.expr}
                     </code>
                   ) : null}
                 </div>
@@ -870,7 +1063,7 @@ export function PlanDesigner({
                   <input
                     type="text"
                     value={selectedTransition.expr}
-                    readOnly={readOnly}
+                    readOnly={!canMutateGraph}
                     onChange={(e) =>
                       commitProject(
                         updateTransition(
@@ -886,7 +1079,7 @@ export function PlanDesigner({
                   />
                 </div>
               ) : null}
-              {!readOnly ? (
+              {canMutateGraph ? (
                 <button
                   type="button"
                   className="ad-btn ad-btn-danger"
@@ -915,12 +1108,12 @@ export function PlanDesigner({
               </p>
               <p className="ad-small">
                 Cardinality: [{selectedEntryPoint.min}..
-                {selectedEntryPoint.max >= 2147483647
+                {selectedEntryPoint.max >= ALICA_INT_MAX
                   ? "∞"
                   : selectedEntryPoint.max}
                 ]
               </p>
-              {!readOnly ? (
+              {canMutateGraph ? (
                 <button
                   type="button"
                   className="ad-btn ad-btn-danger"
@@ -949,7 +1142,7 @@ export function PlanDesigner({
                 {activePlan.transitions.length} transitions
               </p>
 
-              {!readOnly ? (
+              {canMutateGraph ? (
                 <>
                   <div className="ad-insp-group">
                     <div className="ad-lib-label">Add State</div>
@@ -1005,7 +1198,7 @@ export function PlanDesigner({
                             task: newEpTask,
                             state: newEpState,
                             min: 0,
-                            max: 1,
+                            max: ALICA_INT_MAX,
                           })
                         );
                         setNewEpTask("");
@@ -1093,19 +1286,20 @@ export function PlanDesigner({
                         disabled={!renameDraft.trim()}
                         onClick={() => {
                           const nextName = renameDraft.trim();
-                          commitProject(
-                            renameElementProjectWide(
-                              project,
-                              "plan",
-                              activePlan.name,
-                              nextName
-                            )
+                          const updated = renameElementProjectWide(
+                            project,
+                            "plan",
+                            activePlan.name,
+                            nextName
                           );
-                          setBreadcrumb((prev) =>
-                            prev.map((p) =>
-                              p === activePlan.name ? nextName : p
-                            )
-                          );
+                          if (updated !== project) {
+                            commitProject(updated);
+                            setBreadcrumb((prev) =>
+                              prev.map((p) =>
+                                p === activePlan.name ? nextName : p
+                              )
+                            );
+                          }
                           setRenameDraft("");
                         }}
                       >
@@ -1137,12 +1331,15 @@ export function PlanDesigner({
                   type="button"
                   className={`ad-problem-row ad-problem-${f.severity}`}
                   onClick={() => {
-                    if (f.plan && project?.plans[f.plan]) {
+                    if (f.plan && ownHas(project?.plans, f.plan)) {
                       openPlan(f.plan);
                       setTab("canvas");
                       if (
                         f.element &&
-                        project.plans[f.plan]!.states[f.element]
+                        ownHas(
+                          ownGet(project?.plans, f.plan)?.states,
+                          f.element
+                        )
                       ) {
                         setSelection({
                           kind: "state",

@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import type { AlicaProject } from "./model.js";
+import { type AlicaProject, ownGet, resolveTaskName } from "./model.js";
 
 export interface RolesViewProps {
   project: AlicaProject;
@@ -20,9 +20,11 @@ export function RolesView({
   onUpdatePriority,
 }: RolesViewProps) {
   const [filterToPlan, setFilterToPlan] = useState(false);
-  const currentPlan = project.plans[currentPlanName];
+  const currentPlan = ownGet(project.plans, currentPlanName);
   const planTasks = new Set(
-    (currentPlan?.entryPoints ?? []).map((ep) => ep.task)
+    (currentPlan?.entryPoints ?? []).map(
+      (ep) => resolveTaskName(project, ep.task) ?? ep.task
+    )
   );
   const tasks = filterToPlan
     ? project.tasks.filter((t) => planTasks.has(t))
@@ -65,7 +67,7 @@ export function RolesView({
                   <strong>{role.name}</strong>
                 </td>
                 {tasks.map((task) => {
-                  const val = role.priorities[task] ?? 0;
+                  const val = ownGet(role.priorities, task) ?? 0;
                   return (
                     <td key={task}>
                       {readOnly ? (
