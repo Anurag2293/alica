@@ -682,7 +682,12 @@ class Compiler:
                     "minCardinality": ep.get("min", EP_DEFAULTS["min"]),
                     "name": ep.get("name", EP_DEFAULTS["name"]),
                     "plan": el.id,
-                    "positionWeb": self.position(ep_layout.get(ep_key), index, "ep"),
+                    "positionWeb": self.position(
+                        ep_layout.get(ep_key),
+                        index,
+                        "ep",
+                        f"{layout_path(el.module.relpath)} ({el.name}.entryPoints.{ep_key})",
+                    ),
                     "state": state_ids[state_key],
                     "successRequired": ep.get("successRequired", EP_DEFAULTS["successRequired"]),
                     "task": task_ref,
@@ -753,7 +758,10 @@ class Compiler:
                 "keyMapping": self.key_mapping(body.get("in"), body.get("out"), where),
                 "name": body.get("name", TRANSITION_DEFAULTS["name"]),
                 "outState": state_ids[dst],
-                "pointsWeb": [self.point(p) for p in points],
+                "pointsWeb": [
+                    self.point(p, f"{layout_path(el.module.relpath)} ({el.name}.transitions.{tkey})")
+                    for p in points
+                ],
                 "preCondition": pre,
                 "synchronisation": None,
             }
@@ -789,7 +797,12 @@ class Compiler:
                     "id": sync_id,
                     "name": body.get("name", key),
                     "plan": el.id,
-                    "positionWeb": self.position(sync_layout.get(key), index, "sync"),
+                    "positionWeb": self.position(
+                        sync_layout.get(key),
+                        index,
+                        "sync",
+                        f"{layout_path(el.module.relpath)} ({el.name}.synchronisations.{key})",
+                    ),
                     "syncTimeout": body.get("syncTimeout", SYNC_DEFAULTS["syncTimeout"]),
                     "syncedTransitions": synced,
                     "talkTimeout": body.get("talkTimeout", SYNC_DEFAULTS["talkTimeout"]),
@@ -852,7 +865,12 @@ class Compiler:
                 "name": body.get("name", default_name),
                 "outTransitions": [t["id"] for t in transitions if t["inState"] == sid],
                 "parentPlan": el.id,
-                "positionWeb": self.position(state_layout.get(key), index, "state"),
+                "positionWeb": self.position(
+                    state_layout.get(key),
+                    index,
+                    "state",
+                    f"{layout_path(el.module.relpath)} ({el.name}.states.{key})",
+                ),
                 "type": "TerminalState" if terminal else "State",
                 "variableBindings": self.bindings(body.get("variableBindings", []), where),
             }
@@ -891,21 +909,35 @@ class Compiler:
             return {}
         return value
 
-    def position(self, value, index, kind):
+    @staticmethod
+    def _is_finite_coord(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    def position(self, value, index, kind, where="layout"):
         if value is not None:
-            if isinstance(value, list) and len(value) == 2:
+            if (
+                isinstance(value, list)
+                and len(value) == 2
+                and self._is_finite_coord(value[0])
+                and self._is_finite_coord(value[1])
+            ):
                 return {"x": value[0], "y": value[1]}
-            self.err("layout", f"position must be [x, y], got {value!r}")
+            self.err(where, f"position must be [x, y] of finite numbers, got {value!r}")
         if kind == "ep":
             return {"x": 100, "y": 100 + 150 * index}
         if kind == "sync":
             return {"x": 300 + 200 * index, "y": 20}
         return {"x": 300 + 220 * (index % 5), "y": 100 + 150 * (index // 5)}
 
-    def point(self, value):
-        if isinstance(value, list) and len(value) == 2:
+    def point(self, value, where="layout"):
+        if (
+            isinstance(value, list)
+            and len(value) == 2
+            and self._is_finite_coord(value[0])
+            and self._is_finite_coord(value[1])
+        ):
             return {"x": value[0], "y": value[1]}
-        self.err("layout", f"transition point must be [x, y], got {value!r}")
+        self.err(where, f"transition point must be [x, y] of finite numbers, got {value!r}")
         return {"x": 0, "y": 0}
 
 

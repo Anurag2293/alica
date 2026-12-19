@@ -233,7 +233,7 @@ def test_worker_reports_failure_when_sim_fails():
         assert "failed to launch" in mock.completion_payload["error"]
 
 
-def test_worker_handles_409_already_claimed_without_failing():
+def test_worker_rejects_bare_409_claim_as_conflict():
     # A bare 409 without explicit already_finished/completed/failed fails safe as a claim conflict (exit 1).
     with MockConvexServer(_sample_job(), claim_status=409) as mock:
         cfg = WorkerConfig(
@@ -247,6 +247,46 @@ def test_worker_handles_409_already_claimed_without_failing():
         assert (
             worker_main(["--match-id", "match_123", "--convex-url", mock.url, "--token", "worker-secret"]) == 1
         )
+
+
+def test_worker_does_not_report_failed_when_complete_returns_409(tmp_path: Path):
+    fake_sim = tmp_path / "fake_sim.sh"
+    fake_sim.write_text(
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--out\" ]; then OUT=\"$2\"; shift 2; else shift; fi\n"
+        "done\n"
+        "printf '{\"format\":\"alica-sim-replay\",\"version\":1}\\n{\"result\":{\"winner\":\"Blue\"},\"ticks\":10}\\n' > \"$OUT\"\n",
+        encoding="utf-8",
+    )
+    fake_sim.chmod(0o755)
+
+    posted: list[dict[str, Any]] = []
+
+    class CompleteConflictClient:
+        def claim_match(self, match_id: str, claim_id: str | None = None) -> dict[str, Any]:
+            return _sample_job()
+
+        def create_upload_url(self, match_id: str) -> str:
+            return "http://127.0.0.1:9/upload"
+
+        def upload_replay(self, upload_url: str, replay_path: str) -> str:
+            return "storage_ok"
+
+        def complete_match(self, payload: dict[str, Any]) -> None:
+            posted.append(payload)
+            raise MatchAlreadyFinishedError("already completed")
+
+    cfg = WorkerConfig(
+        match_id="match_123",
+        convex_site_url="http://127.0.0.1:9",
+        worker_token="worker-secret",
+        sim_bin=str(fake_sim),
+    )
+    with pytest.raises(MatchAlreadyFinishedError):
+        run_match_job(cfg, client=CompleteConflictClient())  # type: ignore[arg-type]
+    assert len(posted) == 1
+    assert posted[0]["status"] == "completed"
 
 
 def test_worker_reports_timeout_as_failed(tmp_path: Path):

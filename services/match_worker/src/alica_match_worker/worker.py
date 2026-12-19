@@ -10,7 +10,9 @@ Convex worker HTTP contract (Bearer ``WORKER_TOKEN``):
     plain text, or empty body): raises ``MatchClaimConflictError`` (CLI exits ``1``).
 - ``POST /api/worker/upload-url`` with ``{"matchId": str}`` -> ``{"uploadUrl": str}``.
 - ``POST <uploadUrl>`` (``Content-Type: application/x-ndjson``) -> ``{"storageId": str}``.
-- ``POST /api/worker/complete`` with completion or failure payload.
+- ``POST /api/worker/complete`` with completion or failure payload. Must be
+  idempotent or reject terminal-state transitions (the worker will not follow a
+  transient or 409 completion error with a ``failed`` report).
 """
 
 from __future__ import annotations
@@ -641,8 +643,8 @@ def run_match_job(config: WorkerConfig, client: ConvexWorkerClient | None = None
         api.complete_match(completion)
         return completion
     except Exception as err:
-        if reporting_completion and isinstance(err, TransientBackendError):
-            # Do not overwrite a completed match with a permanent failure on transient network errors.
+        if reporting_completion and isinstance(err, (TransientBackendError, MatchAlreadyHandledError)):
+            # Do not overwrite a completed match with a permanent failure on transient or 409 completion errors.
             raise
         message = str(err).strip() or err.__class__.__name__
         if len(message) > MAX_ERROR_CHARS:

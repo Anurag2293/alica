@@ -331,14 +331,19 @@ def test_task_only_submission_is_not_playable():
 
 
 def test_malformed_layout_returns_compile_finding_instead_of_500():
-    bad_layout = "Match:\n  states: [Active]\n"
-    res = compile_plan_files(
-        {"team.alica.yaml": VALID_TEAM_YAML, "team.layout.yaml": bad_layout},
-        allowed_libraries=["football_behaviours"],
-    )
-    assert res["ok"] is False
-    assert res["playable"] is False
-    assert any(f["code"] == "compile" and "layout" in f["message"] for f in res["findings"])
+    for bad_layout in (
+        "Match:\n  states: [Active]\n",
+        "Match:\n  states:\n    Active: [2026-12-20, 0]\n",
+        "Match:\n  states:\n    Active: [.inf, 0]\n",
+        "Match:\n  transitions:\n    'Active -> Hold': [[true, 1]]\n",
+    ):
+        res = compile_plan_files(
+            {"team.alica.yaml": VALID_TEAM_YAML, "team.layout.yaml": bad_layout},
+            allowed_libraries=["football_behaviours"],
+        )
+        assert res["ok"] is False
+        assert res["playable"] is False
+        assert any(f["code"] == "compile" and "team.layout.yaml" in f["message"] for f in res["findings"])
 
     # Also verify via HTTP server (must be 200 with structured finding, never 500).
     server = create_server(
@@ -353,14 +358,18 @@ def test_malformed_layout_returns_compile_finding_instead_of_500():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        status, data = _post_json(
-            f"http://127.0.0.1:{port}/v1/compile",
-            {"files": {"team.alica.yaml": VALID_TEAM_YAML, "team.layout.yaml": bad_layout}},
-            headers={"Authorization": "Bearer secret"},
-        )
-        assert status == 200
-        assert data["playable"] is False
-        assert any("layout" in f["message"] for f in data["findings"])
+        for bad_layout in (
+            "Match:\n  states: [Active]\n",
+            "Match:\n  states:\n    Active: [2026-12-20, 0]\n",
+        ):
+            status, data = _post_json(
+                f"http://127.0.0.1:{port}/v1/compile",
+                {"files": {"team.alica.yaml": VALID_TEAM_YAML, "team.layout.yaml": bad_layout}},
+                headers={"Authorization": "Bearer secret"},
+            )
+            assert status == 200
+            assert data["playable"] is False
+            assert any("team.layout.yaml" in f["message"] for f in data["findings"])
     finally:
         server.shutdown()
         server.server_close()
