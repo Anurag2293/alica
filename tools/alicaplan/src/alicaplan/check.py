@@ -2,7 +2,9 @@ import os
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 
+from .expr import ExprError, parse_expression
 from .jsonio import EXTENSIONS
+from .source import EXPR_LIBRARY
 
 BLACKBOARD_TYPES = {"bool", "int64", "uint64", "double", "std::string", "std::any"}
 ACCESS_TYPES = {"input", "output", "protected"}
@@ -218,19 +220,67 @@ class Checker:
             entries[key] = item
         return entries
 
-    def check_conditions_of(self, doc, data):
+    def check_expression(self, doc, where, cstr, bb_entries, owner_label, allow_local=True):
+        if not isinstance(cstr, str) or not cstr.strip():
+            self.error("expr-syntax", doc, where, f"{owner_label} uses {EXPR_LIBRARY} but has no conditionString")
+            return
+        local_types = None
+        if bb_entries is not None:
+            local_types = {k: v.get("type") for k, v in bb_entries.items() if isinstance(v, dict)}
+        try:
+            parsed = parse_expression(cstr, local_types=local_types if allow_local else {})
+        except ExprError as e:
+            self.error("expr-syntax", doc, where, f"invalid expression in {owner_label}: {e}")
+            return
+        if not allow_local:
+            for key in sorted(parsed.local_keys):
+                self.error("expr-key", doc, where, f"{owner_label} cannot read plan-local key '{key}'; use global.{key}")
+            if parsed.uses_has:
+                self.error("expr-key", doc, where, f"{owner_label} cannot call has(); use has_global()")
+        elif bb_entries is not None:
+            for key in sorted(parsed.local_keys):
+                if key not in bb_entries:
+                    self.error("expr-key", doc, where, f"expression key '{key}' is not in the blackboard of {owner_label}")
+        if parsed.root_type not in ("bool", "any"):
+            self.error("expr-type", doc, where, f"expression in {owner_label} evaluates to {parsed.root_type}, expected bool")
+
+    def check_conditions_of(self, doc, data, owner_bb=None, is_plan=False):
+        is_master = is_plan and bool(data.get("masterPlan"))
         for key in ("preCondition", "runtimeCondition", "postCondition"):
             cond = data.get(key)
             if cond is not None:
-                self.check_condition_object(doc, cond, key)
+                allow_expr = is_plan and ((key == "preCondition" and not is_master) or key == "runtimeCondition")
+                self.check_condition_object(
+                    doc,
+                    cond,
+                    key,
+                    owner_bb=None,
+                    owner_label=f"{data.get('name')}.{key}",
+                    allow_local=False,
+                    allow_expr=allow_expr,
+                )
 
-    def check_condition_object(self, doc, cond, where):
+    def check_condition_object(self, doc, cond, where, owner_bb=None, owner_label=None, allow_local=False, allow_expr=False):
         for var in self.items(doc, cond, "variables", where):
             self.resolve(doc, where, var, {"variable"}, "condition variable")
         for quant in self.items(doc, cond, "quantifiers", where):
             if isinstance(quant, dict):
                 scope = quant.get("scope")
                 self.resolve(doc, where, scope, {"plan", "entrypoint", "state", "terminalstate"}, "quantifier scope")
+        if cond.get("libraryName") == EXPR_LIBRARY:
+            label = owner_label or where
+            if not allow_expr:
+                self.error(
+                    "expr-unsupported",
+                    doc,
+                    where,
+                    f"{label} uses {EXPR_LIBRARY}, which is only supported on non-master plan pre/runtime conditions and transition conditions",
+                )
+                return
+            if cond.get("variables") or cond.get("quantifiers"):
+                self.error("expr-unsupported", doc, where, f"{label} uses {EXPR_LIBRARY} and cannot declare variables or quantifiers")
+                return
+            self.check_expression(doc, where, cond.get("conditionString"), owner_bb, label, allow_local=allow_local)
 
     def check_bindings(self, doc, holder, where):
         for binding in self.items(doc, holder, "variableBindings", where):
@@ -241,8 +291,8 @@ class Checker:
             self.resolve(doc, where, binding.get("variable"), {"variable"}, "variable binding variable")
 
     def check_behaviour(self, doc):
-        self.blackboard(doc, doc.data, "")
-        self.check_conditions_of(doc, doc.data)
+        bb = self.blackboard(doc, doc.data, "")
+        self.check_conditions_of(doc, doc.data, owner_bb=bb)
 
     def check_placeholder(self, doc):
         self.blackboard(doc, doc.data, "")
@@ -282,7 +332,9 @@ class Checker:
             names[cond.get("name")] += 1
             if cond.get("conditionRepository") != doc.data.get("id"):
                 self.error("back-ref", doc, where, f"conditionRepository {cond.get('conditionRepository')} should be {doc.data.get('id')}")
-            self.blackboard(doc, cond, where)
+            bb = self.blackboard(doc, cond, where)
+            if cond.get("libraryName") == EXPR_LIBRARY:
+                self.check_expression(doc, where, cond.get("conditionString"), bb, f"condition '{cond.get('name')}'", allow_local=True)
         for name, count in names.items():
             if count > 1:
                 self.error("duplicate-name", doc, "", f"condition name '{name}' is used {count} times")
@@ -414,8 +466,8 @@ class Checker:
         plan = doc.data
         plan_id = plan.get("id")
         is_master = bool(plan.get("masterPlan"))
-        self.blackboard(doc, plan, "")
-        self.check_conditions_of(doc, plan)
+        plan_bb = self.blackboard(doc, plan, "")
+        self.check_conditions_of(doc, plan, owner_bb=plan_bb, is_plan=True)
 
         local = {}
         for kind in ("entryPoints", "states", "transitions", "synchronisations"):

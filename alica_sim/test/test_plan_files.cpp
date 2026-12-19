@@ -160,5 +160,26 @@ TEST_F(PlanFilesTest, PicksTheSameFileAsTheEngineUnderTheLocaleCollation)
     EXPECT_EQ(files, (std::vector<std::string>{"a/Walk.beh", "B/Walk.beh"})) << chosen;
 }
 
+TEST_F(PlanFilesTest, SkipsExpressionAndDefaultPlanLibraries)
+{
+    std::ofstream(root / "TaskRepository.tsk") << R"({"id": 1, "name": "TaskRepository", "tasks": [{"id": 2, "name": "T", "taskRepository": 1}]})";
+    std::ofstream(root / "ConditionRepository.cnd") << R"({
+      "id": 3, "name": "ConditionRepository",
+      "conditions": [
+        {"id": 4, "name": "ExprCond", "conditionRepository": 3, "libraryName": "alica_expr", "conditionString": "true", "blackboard": []}
+      ]
+    })";
+    std::ofstream(root / "Act.beh") << R"({"id": 5, "name": "Act", "libraryName": "game_behaviours", "blackboard": []})";
+    std::ofstream(root / "Master.pml") << R"({
+      "id": 6, "name": "Master", "libraryName": "", "implementationName": "", "masterPlan": true,
+      "preCondition": {"id": 7, "name": "P", "libraryName": "alica_expr", "conditionString": "true", "enabled": true},
+      "runtimeCondition": {"id": 8, "name": "R", "libraryName": "alica_expr", "conditionString": "true", "enabled": true},
+      "entryPoints": [{"id": 9, "task": "TaskRepository.tsk#2", "state": 10}],
+      "states": [{"id": 10, "confAbstractPlanWrappers": [{"abstractPlan": "Act.beh#5"}]}],
+      "transitions": [{"id": 11, "inState": 10, "outState": 10, "condition": "ConditionRepository.cnd#4"}]
+    })";
+    EXPECT_EQ(planTreeLibraries({root.string()}, "Master"), (std::set<std::string>{"game_behaviours"}));
+}
+
 } // namespace
 } // namespace alica::sim

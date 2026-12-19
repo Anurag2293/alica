@@ -1,4 +1,5 @@
 #include "alica_sim/Runner.h"
+#include "alica_sim/ConditionExpression.h"
 #include "alica_sim/PlanFiles.h"
 
 #include <DynamicBehaviourCreator.h>
@@ -8,6 +9,14 @@
 #include <DynamicPlanCreator.h>
 #include <DynamicTransitionConditionCreator.h>
 #include <DynamicUtilityFunctionCreator.h>
+#include <engine/BasicBehaviour.h>
+#include <engine/BasicCondition.h>
+#include <engine/BasicConstraint.h>
+#include <engine/BasicPlan.h>
+#include <engine/BasicUtilityFunction.h>
+#include <engine/RunningPlan.h>
+#include <engine/model/Plan.h>
+#include <engine/model/Transition.h>
 
 #include <dlfcn.h>
 
@@ -60,6 +69,173 @@ public:
 
 private:
     std::optional<std::string> _old;
+};
+
+class ExpressionBasicCondition : public alica::BasicCondition
+{
+public:
+    explicit ExpressionBasicCondition(ConditionExpression expr)
+            : _expr(std::move(expr))
+    {
+    }
+
+    bool evaluate(std::shared_ptr<alica::RunningPlan> rp, const alica::Blackboard* globalBlackboard) override
+    {
+        return _expr.evaluate(nullptr, rp.get(), globalBlackboard);
+    }
+
+private:
+    ConditionExpression _expr;
+};
+
+class SimConditionCreator : public alica::IConditionCreator
+{
+public:
+    explicit SimConditionCreator(std::string libraryPath)
+            : _libraryPath(std::move(libraryPath))
+    {
+    }
+
+    std::shared_ptr<alica::BasicCondition> createConditions(int64_t conditionConfId, alica::ConditionContext& context) override
+    {
+        if (context.libraryName == kExpressionLibrary) {
+            return std::make_shared<ExpressionBasicCondition>(ConditionExpression::parse(context.conditionString));
+        }
+        if (!_dynamic) {
+            ScopedLibraryPath scope(_libraryPath);
+            _dynamic = std::make_unique<alica::DynamicConditionCreator>();
+        }
+        return _dynamic->createConditions(conditionConfId, context);
+    }
+
+private:
+    std::string _libraryPath;
+    std::unique_ptr<alica::DynamicConditionCreator> _dynamic;
+};
+
+class SimTransitionConditionCreator : public alica::ITransitionConditionCreator
+{
+public:
+    explicit SimTransitionConditionCreator(std::string libraryPath)
+            : _libraryPath(std::move(libraryPath))
+    {
+    }
+
+    alica::TransitionConditionCallback createConditions(int64_t conditionId, alica::TransitionConditionContext& context) override
+    {
+        if (context.libraryName == kExpressionLibrary) {
+            auto expr = std::make_shared<ConditionExpression>(ConditionExpression::parse(context.conditionString));
+            return [expr = std::move(expr)](const alica::Blackboard* input, const alica::RunningPlan* rp, const alica::Blackboard* globalBlackboard) {
+                return expr->evaluate(input, rp, globalBlackboard);
+            };
+        }
+        if (!_dynamic) {
+            ScopedLibraryPath scope(_libraryPath);
+            _dynamic = std::make_unique<alica::DynamicTransitionConditionCreator>();
+        }
+        return _dynamic->createConditions(conditionId, context);
+    }
+
+private:
+    std::string _libraryPath;
+    std::unique_ptr<alica::DynamicTransitionConditionCreator> _dynamic;
+};
+
+class SimPlanCreator : public alica::IPlanCreator
+{
+public:
+    explicit SimPlanCreator(std::string libraryPath)
+            : _libraryPath(std::move(libraryPath))
+    {
+    }
+
+    std::unique_ptr<alica::BasicPlan> createPlan(int64_t planId, alica::PlanContext& context) override
+    {
+        if (context.planModel && context.planModel->getLibraryName().empty()) {
+            return alica::BasicPlan::create(context);
+        }
+        if (!_dynamic) {
+            ScopedLibraryPath scope(_libraryPath);
+            _dynamic = std::make_unique<alica::DynamicPlanCreator>();
+        }
+        return _dynamic->createPlan(planId, context);
+    }
+
+private:
+    std::string _libraryPath;
+    std::unique_ptr<alica::DynamicPlanCreator> _dynamic;
+};
+
+class SimUtilityFunctionCreator : public alica::IUtilityCreator
+{
+public:
+    explicit SimUtilityFunctionCreator(std::string libraryPath)
+            : _libraryPath(std::move(libraryPath))
+    {
+    }
+
+    std::shared_ptr<alica::BasicUtilityFunction> createUtility(int64_t utilityFunctionConfId, alica::UtilityFunctionContext& context) override
+    {
+        if (context.libraryName.empty()) {
+            return alica::BasicUtilityFunction::create(context);
+        }
+        if (!_dynamic) {
+            ScopedLibraryPath scope(_libraryPath);
+            _dynamic = std::make_unique<alica::DynamicUtilityFunctionCreator>();
+        }
+        return _dynamic->createUtility(utilityFunctionConfId, context);
+    }
+
+private:
+    std::string _libraryPath;
+    std::unique_ptr<alica::DynamicUtilityFunctionCreator> _dynamic;
+};
+
+class SimBehaviourCreator : public alica::IBehaviourCreator
+{
+public:
+    explicit SimBehaviourCreator(std::string libraryPath)
+            : _libraryPath(std::move(libraryPath))
+    {
+    }
+
+    std::unique_ptr<alica::BasicBehaviour> createBehaviour(int64_t behaviourId, alica::BehaviourContext& context) override
+    {
+        if (!_dynamic) {
+            ScopedLibraryPath scope(_libraryPath);
+            _dynamic = std::make_unique<alica::DynamicBehaviourCreator>();
+        }
+        return _dynamic->createBehaviour(behaviourId, context);
+    }
+
+private:
+    std::string _libraryPath;
+    std::unique_ptr<alica::DynamicBehaviourCreator> _dynamic;
+};
+
+class SimConstraintCreator : public alica::IConstraintCreator
+{
+public:
+    explicit SimConstraintCreator(std::string libraryPath)
+            : _libraryPath(std::move(libraryPath))
+    {
+    }
+
+    std::shared_ptr<alica::BasicConstraint> createConstraint(int64_t constraintConfId, alica::ConstraintContext& context) override
+    {
+        if (context.libraryName == kExpressionLibrary) {
+            throw ExpressionError("expression conditions do not support variables or quantifiers");
+        }
+        if (!_dynamic) {
+            ScopedLibraryPath scope(_libraryPath);
+            _dynamic = std::make_unique<alica::DynamicConstraintCreator>();
+        }
+        return _dynamic->createConstraint(constraintConfId, context);
+    }
+
+private:
+    std::string _libraryPath;
+    std::unique_ptr<alica::DynamicConstraintCreator> _dynamic;
 };
 
 } // namespace
@@ -118,10 +294,10 @@ std::vector<std::string> DynamicTeamFactory::librarySearchPath() const
 
 AlicaCreators DynamicTeamFactory::creators()
 {
-    ScopedLibraryPath scope(join(librarySearchPath(), ':'));
-    return AlicaCreators(std::make_unique<DynamicConditionCreator>(), std::make_unique<DynamicUtilityFunctionCreator>(),
-            std::make_unique<DynamicConstraintCreator>(), std::make_unique<DynamicBehaviourCreator>(), std::make_unique<DynamicPlanCreator>(),
-            std::make_unique<DynamicTransitionConditionCreator>());
+    const std::string path = join(librarySearchPath(), ':');
+    return AlicaCreators(std::make_unique<SimConditionCreator>(path), std::make_unique<SimUtilityFunctionCreator>(path),
+            std::make_unique<SimConstraintCreator>(path), std::make_unique<SimBehaviourCreator>(path), std::make_unique<SimPlanCreator>(path),
+            std::make_unique<SimTransitionConditionCreator>(path));
 }
 
 std::vector<std::pair<std::string, std::string>> DynamicTeamFactory::libraries() const

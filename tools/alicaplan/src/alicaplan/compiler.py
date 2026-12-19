@@ -10,6 +10,7 @@ from .source import (
     COND_DEFAULTS,
     DEFAULT_ACCESS,
     EP_DEFAULTS,
+    EXPR_LIBRARY,
     EXT_KIND,
     KIND_EXT,
     MODULE_KEYS,
@@ -105,11 +106,19 @@ class Compiler:
             self.collect(module)
         for el in self.elements:
             self.assign_nested(el)
-        docs = []
-        for el in self.elements:
+        order = {"plan": 0, "behaviour": 0, "plantype": 0, "placeholder": 0, "taskrepository": 0, "roleset": 0, "conditionrepository": 1}
+        built = {}
+        for el in sorted(self.elements, key=lambda e: order.get(e.kind, 0)):
             data = getattr(self, "build_" + el.kind)(el)
             if data is not None:
-                docs.append(Doc(el.outpath, data))
+                built[id(el)] = Doc(el.outpath, data)
+        # Also build any implicit condition repositories created by inline transition expressions.
+        for el in self.elements:
+            if id(el) not in built:
+                data = getattr(self, "build_" + el.kind)(el)
+                if data is not None:
+                    built[id(el)] = Doc(el.outpath, data)
+        docs = [built[id(el)] for el in self.elements if id(el) in built]
         if self.errors:
             raise CompileError(self.errors)
         return docs
@@ -196,7 +205,9 @@ class Compiler:
                 if not isinstance(name, str) or not name or "#" in name or "/" in name:
                     self.err(el.where, f"invalid condition name {name!r}")
                     continue
-                self.check_keys(f"{el.where}.conditions.{name}", spec, {"id", "comment", "library", "blackboard"})
+                self.check_keys(
+                    f"{el.where}.conditions.{name}", spec, {"id", "comment", "library", "blackboard", "expr", "conditionString"}
+                )
                 nested = Nested(name, el, spec, self.ident(spec, f"cnd:{el.name}/condition:{name}"))
                 el.nested[name] = nested
                 self.conditions.setdefault(name, []).append(nested)
@@ -308,12 +319,35 @@ class Compiler:
                     outputs.append({"childKey": child, "parentKey": parent})
         return {"input": inputs, "output": outputs}
 
-    def condition_object(self, spec, where, qualified, scopes=None):
+    def condition_object(self, spec, where, qualified, scopes=None, allow_expr=False):
         if spec is None:
             return None
-        if not self.check_keys(where, spec, set(COND_DEFAULTS) | {"id"}):
+        if isinstance(spec, str):
+            spec = {"expr": spec}
+        if not self.check_keys(where, spec, set(COND_DEFAULTS) | {"id", "expr", "library"}):
+            return None
+        if "expr" in spec and "conditionString" in spec:
+            self.err(where, "cannot specify both 'expr' and 'conditionString'")
             return None
         data = {key: spec.get(key, default) for key, default in COND_DEFAULTS.items()}
+        is_expr = "expr" in spec or spec.get("library") == EXPR_LIBRARY
+        if is_expr and not allow_expr:
+            self.err(where, "expression conditions are only supported on non-master plan pre/runtime conditions and transition conditions")
+            return None
+        if is_expr and (data["variables"] or data["quantifiers"]):
+            self.err(where, "expression conditions do not support variables or quantifiers")
+            return None
+        if "expr" in spec:
+            expr = spec["expr"]
+            if not isinstance(expr, str) or not expr.strip():
+                self.err(where, "'expr' must be a non-empty string")
+            else:
+                data["conditionString"] = expr
+            if "library" in spec and spec["library"] != EXPR_LIBRARY:
+                self.err(where, f"'expr' cannot be combined with library '{spec['library']}'")
+            data["libraryName"] = EXPR_LIBRARY
+        elif "library" in spec:
+            data["libraryName"] = spec["library"]
         data["id"] = self.ident(spec, qualified)
         quantifiers = []
         for index, quant in enumerate(data["quantifiers"] or []):
@@ -441,18 +475,104 @@ class Compiler:
             return None
         conditions = []
         for n in el.nested.values():
-            library = n.spec.get("library", el.module.data.get("library", ""))
-            conditions.append(
-                {
-                    "blackboard": self.blackboard(n.spec.get("blackboard"), f"{el.where}.conditions.{n.name}", "condition", f"cnd:{el.name}/condition:{n.name}"),
-                    "comment": n.spec.get("comment", ""),
-                    "conditionRepository": el.id,
-                    "id": n.id,
-                    "libraryName": library,
-                    "name": n.name,
-                }
-            )
+            cwhere = f"{el.where}.conditions.{n.name}"
+            has_expr = "expr" in n.spec
+            has_cstr = "conditionString" in n.spec
+            if has_expr and has_cstr:
+                self.err(cwhere, "cannot specify both 'expr' and 'conditionString'")
+            if has_expr:
+                expr = n.spec["expr"]
+                if not isinstance(expr, str) or not expr.strip():
+                    self.err(cwhere, "'expr' must be a non-empty string")
+                if "library" in n.spec and n.spec["library"] != EXPR_LIBRARY:
+                    self.err(cwhere, f"'expr' cannot be combined with library '{n.spec['library']}'")
+                library = EXPR_LIBRARY
+                cstr = expr if isinstance(expr, str) else ""
+            else:
+                library = n.spec.get("library", el.module.data.get("library", ""))
+                cstr = n.spec.get("conditionString")
+            entry = {
+                "blackboard": self.blackboard(n.spec.get("blackboard"), cwhere, "condition", f"cnd:{el.name}/condition:{n.name}"),
+                "comment": n.spec.get("comment", ""),
+                "conditionRepository": el.id,
+                "id": n.id,
+                "libraryName": library,
+                "name": n.name,
+            }
+            if has_expr or (cstr is not None and cstr != ""):
+                entry["conditionString"] = cstr
+            conditions.append(entry)
         return {"comment": el.spec.get("comment", ""), "conditions": conditions, "id": el.id, "name": el.name}
+
+    def ensure_condition_repo(self, module):
+        for el in self.elements:
+            if el.kind == "conditionrepository" and el.module is module:
+                return el
+        base_name = REPO_DEFAULT_NAME["conditionrepository"]
+        name = base_name
+        if (name, "conditionrepository") in self.by_name:
+            stem = os.path.splitext(os.path.splitext(os.path.basename(module.relpath))[0])[0]
+            name = f"{stem}_{base_name}"
+            suffix = 2
+            while (name, "conditionrepository") in self.by_name:
+                name = f"{stem}_{base_name}_{suffix}"
+                suffix += 1
+        el = Element("conditionrepository", name, module, {"conditions": {}}, f"{module.relpath}: condition_repository")
+        el.id = hash_id(f"cnd:{name}")
+        self.by_name[(name, "conditionrepository")] = el
+        self.elements.append(el)
+        return el
+
+    @staticmethod
+    def infer_constant_type(value):
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, int):
+            return "int64"
+        if isinstance(value, float):
+            return "double"
+        if isinstance(value, str):
+            return "std::string"
+        return "std::string"
+
+    def make_inline_expr_condition(self, plan_el, plan_bb_spec, tkey, body, where):
+        expr = body["expr"]
+        if not isinstance(expr, str) or not expr.strip():
+            self.err(where, "'expr' must be a non-empty string")
+            return None
+        repo = self.ensure_condition_repo(plan_el.module)
+        safe_key = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in f"{plan_el.name}_{tkey}")
+        cond_name = f"expr_{safe_key}"
+        suffix = 2
+        while cond_name in repo.nested:
+            cond_name = f"expr_{safe_key}_{suffix}"
+            suffix += 1
+        bb_spec = {}
+        if isinstance(body.get("blackboard"), dict):
+            bb_spec.update(body["blackboard"])
+        if isinstance(body.get("in"), dict):
+            plan_types = {}
+            if isinstance(plan_bb_spec, dict):
+                for pk, pv in plan_bb_spec.items():
+                    if isinstance(pv, str):
+                        plan_types[pk] = pv
+                    elif isinstance(pv, dict) and isinstance(pv.get("type"), str):
+                        plan_types[pk] = pv["type"]
+            for child_key, source in body["in"].items():
+                if child_key in bb_spec:
+                    continue
+                if isinstance(source, str) and source in plan_types:
+                    bb_spec[child_key] = plan_types[source]
+                elif isinstance(source, dict) and set(source) == {"value"} and source["value"] is not None:
+                    bb_spec[child_key] = self.infer_constant_type(source["value"])
+        spec = {"expr": expr}
+        if bb_spec:
+            spec["blackboard"] = bb_spec
+        cid = hash_id(f"cnd:{repo.name}/condition:{cond_name}")
+        nested = Nested(cond_name, repo, spec, cid)
+        repo.nested[cond_name] = nested
+        self.conditions.setdefault(cond_name, []).append(nested)
+        return f"{repo.filename}#{cid}"
 
     def build_roleset(self, el):
         spec = el.spec
@@ -591,7 +711,7 @@ class Compiler:
                 continue
             if isinstance(body, str):
                 body = {"condition": body}
-            if not self.check_keys(where, body, set(TRANSITION_DEFAULTS) | {"id", "condition", "in", "out", "pre"}):
+            if not self.check_keys(where, body, set(TRANSITION_DEFAULTS) | {"id", "condition", "expr", "blackboard", "in", "out", "pre"}):
                 continue
             parsed.append((label, src, dst, body, where))
         trans_keys = dup_keys([p[0] for p in parsed], " #")
@@ -602,7 +722,11 @@ class Compiler:
             tq = f"{q}/transition:{tkey}"
             cond_ref = None
             cond = None
-            if body.get("condition") is not None:
+            if "expr" in body and body.get("condition") is not None:
+                self.err(where, "transition cannot set both 'condition' and 'expr'")
+            elif "expr" in body:
+                cond_ref = self.make_inline_expr_condition(el, spec.get("blackboard"), tkey, body, where)
+            elif body.get("condition") is not None:
                 cond_ref, cond = self.ref_nested(body["condition"], where, self.conditions, "condition")
             elif "condition" not in body:
                 self.err(where, "transition needs a condition")
@@ -739,8 +863,8 @@ class Compiler:
             "libraryName": el.library,
             "masterPlan": get("master"),
             "name": el.name,
-            "preCondition": self.condition_object(spec.get("pre"), el.where + ".pre", q + "/pre", scopes),
-            "runtimeCondition": self.condition_object(spec.get("runtime"), el.where + ".runtime", q + "/runtime", scopes),
+            "preCondition": self.condition_object(spec.get("pre"), el.where + ".pre", q + "/pre", scopes, allow_expr=not get("master")),
+            "runtimeCondition": self.condition_object(spec.get("runtime"), el.where + ".runtime", q + "/runtime", scopes, allow_expr=True),
             "states": states,
             "synchronisations": syncs,
             "transitions": transitions,

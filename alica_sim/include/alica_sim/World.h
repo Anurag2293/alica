@@ -9,6 +9,11 @@
 #include <cstdint>
 #include <string>
 
+namespace alica
+{
+class Blackboard;
+}
+
 namespace alica::sim
 {
 
@@ -36,6 +41,16 @@ public:
     virtual void writeHeader(JsonWriter& w) const = 0;
     virtual void writeFrame(JsonWriter& w) const = 0;
     virtual void writeResult(JsonWriter& w) const = 0;
+};
+
+// Optional extension interface for world plugins that publish scalar perception keys
+// into each agent's global blackboard. Discovered via dynamic_cast so World's vtable
+// remains ABI-compatible with existing plugins.
+class BlackboardAwareWorld
+{
+public:
+    virtual ~BlackboardAwareWorld() = default;
+    virtual void attachBlackboard(int64_t agentId, alica::Blackboard& globalBlackboard) = 0;
 };
 
 using CreateWorldFn = World* (*) ();

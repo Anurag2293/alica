@@ -39,6 +39,7 @@ TERMINAL_KEY = re.compile(r"^(success|failure)(?:\.([2-9]|[1-9][0-9]+))?$")
 TRANSITION_SEP = " -> "
 
 DEFAULT_ACCESS = {"plan": "protected", "behaviour": "input", "condition": "input", "placeholder": "input"}
+EXPR_LIBRARY = "alica_expr"
 
 PLAN_DEFAULTS = {
     "comment": "",

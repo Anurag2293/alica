@@ -1,4 +1,5 @@
 #include "alica_sim/PlanFiles.h"
+#include "alica_sim/ConditionExpression.h"
 #include "alica_sim/MatchConfig.h"
 
 #include <dirent.h>
@@ -117,11 +118,11 @@ void addReference(const YAML::Node& value, const std::string& key, const std::st
     }
 }
 
-void scan(const YAML::Node& node, const std::string& path, bool collectLibraries, std::set<std::string>& libraries, std::vector<Reference>& references)
+void scan(const YAML::Node& node, const std::string& path, std::vector<Reference>& references)
 {
     if (node.IsSequence()) {
         for (const auto& item : node) {
-            scan(item, path, collectLibraries, libraries, references);
+            scan(item, path, references);
         }
         return;
     }
@@ -131,11 +132,7 @@ void scan(const YAML::Node& node, const std::string& path, bool collectLibraries
     for (const auto& kv : node) {
         const std::string& key = kv.first.Scalar();
         const YAML::Node& value = kv.second;
-        if (key == "libraryName") {
-            if (collectLibraries && value.IsScalar() && !value.Scalar().empty()) {
-                libraries.insert(value.Scalar());
-            }
-        } else if (key == "taskPriorities" && value.IsMap()) {
+        if (key == "taskPriorities" && value.IsMap()) {
             for (const auto& priority : value) {
                 addReference(priority.first, key, path, references);
             }
@@ -152,12 +149,38 @@ void scan(const YAML::Node& node, const std::string& path, bool collectLibraries
                 if (item.IsScalar()) {
                     addReference(item, key, path, references);
                 } else {
-                    scan(item, path, collectLibraries, libraries, references);
+                    scan(item, path, references);
                 }
             }
         } else {
-            scan(value, path, collectLibraries, libraries, references);
+            scan(value, path, references);
         }
+    }
+}
+
+void addRuntimeLibrary(const std::string& lib, std::set<std::string>& libraries)
+{
+    if (!lib.empty() && lib != kExpressionLibrary) {
+        libraries.insert(lib);
+    }
+}
+
+void collectPlanLibraries(const YAML::Node& doc, std::set<std::string>& libraries)
+{
+    const std::string planLib = doc["libraryName"] && doc["libraryName"].IsScalar() ? doc["libraryName"].Scalar() : "";
+    addRuntimeLibrary(planLib, libraries);
+    if (const YAML::Node pre = doc["preCondition"]; pre && pre.IsMap()) {
+        const bool enabled = !pre["enabled"] || !pre["enabled"].IsScalar() || pre["enabled"].as<bool>(true);
+        if (enabled) {
+            const std::string condLib =
+                    pre["libraryName"] && pre["libraryName"].IsScalar() && !pre["libraryName"].Scalar().empty() ? pre["libraryName"].Scalar() : planLib;
+            addRuntimeLibrary(condLib, libraries);
+        }
+    }
+    if (const YAML::Node rt = doc["runtimeCondition"]; rt && rt.IsMap()) {
+        const std::string condLib =
+                rt["libraryName"] && rt["libraryName"].IsScalar() && !rt["libraryName"].Scalar().empty() ? rt["libraryName"].Scalar() : planLib;
+        addRuntimeLibrary(condLib, libraries);
     }
 }
 
@@ -261,7 +284,15 @@ std::set<std::string> planTreeLibraries(const std::vector<std::string>& folders,
             conditionFiles[name] = path;
         }
         std::vector<Reference> references;
-        scan(load(path), path, ext == ".pml" || ext == ".beh", libraries, references);
+        const YAML::Node doc = load(path);
+        scan(doc, path, references);
+        if (ext == ".beh") {
+            if (doc["libraryName"] && doc["libraryName"].IsScalar()) {
+                addRuntimeLibrary(doc["libraryName"].Scalar(), libraries);
+            }
+        } else if (ext == ".pml") {
+            collectPlanLibraries(doc, libraries);
+        }
         for (const Reference& ref : references) {
             if (extension(ref.file) == ".plh") {
                 throw ConfigError(path + " references the placeholder " + ref.file + ", and alica_sim does not support placeholder mappings");
@@ -277,9 +308,8 @@ std::set<std::string> planTreeLibraries(const std::vector<std::string>& folders,
     for (const auto& [name, path] : conditionFiles) {
         const std::set<int64_t>& ids = conditionIds[name];
         for (const auto& condition : load(path)["conditions"]) {
-            if (condition["id"] && ids.count(condition["id"].as<int64_t>()) && condition["name"].as<std::string>("") != "DefaultCondition" &&
-                    !condition["libraryName"].as<std::string>("").empty()) {
-                libraries.insert(condition["libraryName"].as<std::string>());
+            if (condition["id"] && ids.count(condition["id"].as<int64_t>()) && condition["name"].as<std::string>("") != "DefaultCondition") {
+                addRuntimeLibrary(condition["libraryName"].as<std::string>(""), libraries);
             }
         }
     }

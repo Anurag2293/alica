@@ -148,6 +148,12 @@ public:
     virtual void writeResult(JsonWriter&) const = 0;     // final result (score, winner)
 };
 
+class BlackboardAwareWorld {  // optional extension interface, discovered via dynamic_cast
+public:
+    virtual ~BlackboardAwareWorld() = default;
+    virtual void attachBlackboard(int64_t agentId, alica::Blackboard& globalBb) = 0;
+};
+
 extern "C" alica::sim::World* alica_sim_create_world();  // exported by a plugin library
 ```
 
@@ -215,11 +221,12 @@ public:
 ```
 
 The runner's default `TeamFactory`, `DynamicTeamFactory`, uses `alica_dynamic_loading`, which
-loads behaviour, condition and utility libraries by the `libraryName` in the plans. Its
-creators read their search path from `LD_LIBRARY_PATH` when they are constructed, so the
-factory sets it to the team's `libraries` followed by the inherited value while it builds them,
-then restores it. `libraries()` collects the `libraryName` of every plan and behaviour in the
-master plan's tree, and of the conditions the tree references, and resolves each the same way.
+loads behaviour, condition and utility libraries by the `libraryName` in the plans. Conditions with
+`libraryName: "alica_expr"` are compiled from `conditionString` by `ConditionExpression` without
+loading a shared library, and plans with an empty `libraryName` default to `BasicPlan` and
+`BasicUtilityFunction`. Its creators lazily capture the search path from the team's `libraries`
+followed by the inherited `LD_LIBRARY_PATH`. `libraries()` collects the non-empty runtime
+`libraryName`s of the master plan's tree (skipping `alica_expr`), and resolves each the same way.
 Other compiled plans in the folders are ignored.
 
 ### Match

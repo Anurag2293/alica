@@ -172,6 +172,9 @@ void Match::start()
             AgentSpec spec{team.name, static_cast<int>(teamIndex), player.name, player.id, static_cast<int>(playerIndex), player.params};
             std::any io = _world->addAgent(spec);
             _agents.push_back(std::make_unique<Agent>(spec, team, configRoot.string(), _time, _scheduler, owner++, *_buses.back(), std::move(io)));
+            if (auto* bbWorld = dynamic_cast<BlackboardAwareWorld*>(_world.get())) {
+                bbWorld->attachBlackboard(spec.id, *_agents.back()->context().getGlobalBlackboardShared());
+            }
             _agents.back()->start(_factories.back()->creators());
         }
     }

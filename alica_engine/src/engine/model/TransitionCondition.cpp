@@ -36,4 +36,14 @@ void TransitionCondition::setLibraryName(const std::string& libraryname)
 {
     _libraryName = libraryname;
 }
+
+const std::string& TransitionCondition::getConditionString() const
+{
+    return _conditionString;
+}
+
+void TransitionCondition::setConditionString(const std::string& conditionString)
+{
+    _conditionString = conditionString;
+}
 } /* namespace alica */
