@@ -656,7 +656,7 @@ class Compiler:
         ep_task_keys = [ep.get("task") if isinstance(ep, dict) else None for ep in eps_spec]
         ep_keys = dup_keys([str(k) for k in ep_task_keys], " #")
         ep_of_state = {}
-        ep_layout = layout.get("entryPoints") or {}
+        ep_layout = self._layout_mapping(layout, "entryPoints", el)
         for index, (ep, ep_key) in enumerate(zip(eps_spec, ep_keys)):
             where = f"{el.where}.entryPoints[{index}]"
             if not self.check_keys(where, ep, set(EP_DEFAULTS) | {"id", "task", "state"}):
@@ -717,7 +717,7 @@ class Compiler:
         trans_keys = dup_keys([p[0] for p in parsed], " #")
         transitions = []
         trans_by_key = {}
-        trans_layout = layout.get("transitions") or {}
+        trans_layout = self._layout_mapping(layout, "transitions", el)
         for (label, src, dst, body, where), tkey in zip(parsed, trans_keys):
             tq = f"{q}/transition:{tkey}"
             cond_ref = None
@@ -734,7 +734,17 @@ class Compiler:
                 pre = None
             else:
                 pre = self.condition_object(body.get("pre") or {}, where + ".pre", tq + "/pre", scopes)
-            points = trans_layout.get(tkey) or []
+            raw_points = trans_layout.get(tkey)
+            if raw_points is None:
+                points = []
+            elif isinstance(raw_points, list):
+                points = raw_points
+            else:
+                self.err(
+                    layout_path(el.module.relpath),
+                    f"layout of {el.name}.transitions.{tkey} must be a list of [x, y] points",
+                )
+                points = []
             tr = {
                 "comment": body.get("comment", TRANSITION_DEFAULTS["comment"]),
                 "condition": cond_ref,
@@ -755,7 +765,7 @@ class Compiler:
         if not isinstance(sync_spec, dict):
             self.err(el.where, "synchronisations must be a mapping of name to definition")
             sync_spec = {}
-        sync_layout = layout.get("synchronisations") or {}
+        sync_layout = self._layout_mapping(layout, "synchronisations", el)
         for index, (key, body) in enumerate(sync_spec.items()):
             where = f"{el.where}.synchronisations.{key}"
             body = {} if body is None else body
@@ -787,7 +797,7 @@ class Compiler:
             )
 
         states = []
-        state_layout = layout.get("states") or {}
+        state_layout = self._layout_mapping(layout, "states", el)
         for index, (key, body) in enumerate(state_bodies.items()):
             where = f"{el.where}.states.{key}"
             allowed = {"id", "name", "comment", "children", "terminal", "post", "variableBindings"}
@@ -872,6 +882,15 @@ class Compiler:
             "variables": get("variables"),
         }
 
+    def _layout_mapping(self, layout, field, el):
+        value = layout.get(field)
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            self.err(layout_path(el.module.relpath), f"layout of {el.name}.{field} must be a mapping")
+            return {}
+        return value
+
     def position(self, value, index, kind):
         if value is not None:
             if isinstance(value, list) and len(value) == 2:
@@ -904,10 +923,17 @@ def load_modules(src_root):
         lpath = layout_path(path)
         if os.path.exists(lpath):
             try:
-                layout = load_yaml(lpath) or {}
+                loaded_layout = load_yaml(lpath)
             except Exception as e:
                 errors.append(f"{os.path.relpath(lpath, src_root)}: {e}")
-        modules.append(Module(rel.replace(os.sep, "/"), data, layout if isinstance(layout, dict) else {}))
+            else:
+                if loaded_layout is None:
+                    layout = {}
+                elif isinstance(loaded_layout, dict):
+                    layout = loaded_layout
+                else:
+                    errors.append(f"{os.path.relpath(lpath, src_root)}: layout file must be a mapping")
+        modules.append(Module(rel.replace(os.sep, "/"), data, layout))
     if errors:
         raise CompileError(errors)
     return modules

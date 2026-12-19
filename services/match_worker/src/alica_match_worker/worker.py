@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator
 
@@ -36,7 +37,15 @@ class MatchJobValidationError(ValueError):
 
 
 class MatchAlreadyHandledError(Exception):
-    """Raised when the backend reports a match is already claimed or finished (409)."""
+    """Base error when the backend returns 409 for a match claim."""
+
+
+class MatchAlreadyFinishedError(MatchAlreadyHandledError):
+    """Raised when the match is already completed or failed (worker may exit 0)."""
+
+
+class MatchClaimConflictError(MatchAlreadyHandledError):
+    """Raised when another active worker currently holds the claim (worker must exit non-zero)."""
 
 
 class WorkerExecutionError(RuntimeError):
@@ -52,6 +61,7 @@ class WorkerConfig:
     match_id: str
     convex_site_url: str
     worker_token: str
+    claim_id: str | None = None
     sim_bin: str = "alica_sim_run"
     plugin_paths: tuple[str, ...] = ()
     allowed_libraries: tuple[str, ...] | None = None
@@ -367,7 +377,16 @@ class ConvexWorkerClient:
             except urllib.error.HTTPError as err:
                 err_body = err.read().decode("utf-8", errors="replace")[:500]
                 if err.code == 409:
-                    raise MatchAlreadyHandledError(err_body or "match already claimed or finished") from err
+                    conflict_data: dict[str, Any] = {}
+                    try:
+                        parsed_err = json.loads(err_body)
+                        if isinstance(parsed_err, dict):
+                            conflict_data = parsed_err
+                    except json.JSONDecodeError:
+                        pass
+                    if conflict_data.get("code") == "already_claimed" or conflict_data.get("status") == "running":
+                        raise MatchClaimConflictError(err_body or "match is currently claimed by another worker") from err
+                    raise MatchAlreadyFinishedError(err_body or "match already finished") from err
                 if err.code in TRANSIENT_HTTP_CODES:
                     if attempt + 1 < attempts:
                         time.sleep(self.retry_backoff_seconds * (2**attempt))
@@ -381,8 +400,14 @@ class ConvexWorkerClient:
                 raise TransientBackendError(f"network error calling {path}: {err.reason}") from err
         raise TransientBackendError(f"exhausted retries calling {path}")  # pragma: no cover
 
-    def claim_match(self, match_id: str) -> dict[str, Any]:
-        return self._post_json("/api/worker/claim", {"matchId": match_id}, retries=1)
+    def claim_match(self, match_id: str, claim_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"matchId": match_id}
+        if claim_id:
+            payload["claimId"] = claim_id
+        # Retrying claim is safe when claimId is supplied because the backend treats
+        # identical claimIds for an active claim as idempotent.
+        retries = self.max_retries if claim_id else 1
+        return self._post_json("/api/worker/claim", payload, retries=retries)
 
     def create_upload_url(self, match_id: str) -> str:
         data = self._post_json("/api/worker/upload-url", {"matchId": match_id}, retries=self.max_retries)
@@ -432,6 +457,40 @@ class ConvexWorkerClient:
         self._post_json("/api/worker/complete", payload, retries=self.max_retries)
 
 
+def _normalize_replay_header(replay_path: str, team_dirs: list[tuple[int, str]]) -> None:
+    """Replace ephemeral temp plan paths in replay header line 1 with stable team_N labels."""
+    replacements: list[tuple[bytes, bytes]] = []
+    for idx, team_dir in team_dirs:
+        stable = json.dumps(f"team_{idx}").encode("utf-8")
+        candidates = {
+            os.path.abspath(team_dir),
+            os.path.realpath(team_dir),
+            os.path.normpath(team_dir),
+        }
+        for path_str in sorted(candidates, key=len, reverse=True):
+            replacements.append((json.dumps(path_str).encode("utf-8"), stable))
+
+    tmp_path = f"{replay_path}.norm"
+    with open(replay_path, "rb") as src, open(tmp_path, "wb") as dst:
+        first_line = src.readline()
+        if first_line:
+            normalized_header = first_line
+            for old_lit, new_lit in replacements:
+                normalized_header = normalized_header.replace(old_lit, new_lit)
+            # Sanity-check that the header remains valid JSON.
+            try:
+                json.loads(normalized_header.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as err:
+                raise WorkerExecutionError(f"replay header is not valid JSON: {err}") from err
+            dst.write(normalized_header)
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+    os.replace(tmp_path, replay_path)
+
+
 def execute_match_locally(
     job: dict[str, Any],
     *,
@@ -447,8 +506,10 @@ def execute_match_locally(
     trusted_libs = [os.path.abspath(p) for p in plugin_paths if p]
 
     yaml_teams: list[dict[str, Any]] = []
+    team_dirs: list[tuple[int, str]] = []
     for idx, team in enumerate(validated["teams"]):
         team_dir = os.path.join(work_root, f"team_{idx}")
+        team_dirs.append((idx, team_dir))
         os.makedirs(team_dir, exist_ok=True)
         for rel, content in team["planFiles"].items():
             dest = os.path.join(team_dir, rel)
@@ -509,6 +570,7 @@ def execute_match_locally(
             detail = detail[-MAX_ERROR_CHARS:]
         raise WorkerExecutionError(f"alica_sim_run exited with status {proc.returncode}: {detail}")
 
+    _normalize_replay_header(out_replay_path, team_dirs)
     return inspect_replay_file(out_replay_path)
 
 
@@ -519,8 +581,9 @@ def run_match_job(config: WorkerConfig, client: ConvexWorkerClient | None = None
         config.worker_token,
         timeout=config.http_timeout_seconds,
     )
+    claim_id = config.claim_id or os.environ.get("CLOUD_RUN_EXECUTION") or str(uuid.uuid4())
 
-    raw_job = api.claim_match(config.match_id)
+    raw_job = api.claim_match(config.match_id, claim_id=claim_id)
     reporting_completion = False
     try:
         validated_job = validate_match_job(raw_job, allowed_libraries=config.allowed_libraries)
@@ -597,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--match-id", default=os.environ.get("MATCH_ID"))
     parser.add_argument("--convex-url", default=os.environ.get("CONVEX_SITE_URL"))
     parser.add_argument("--token", default=os.environ.get("WORKER_TOKEN"))
+    parser.add_argument("--claim-id", default=os.environ.get("CLOUD_RUN_EXECUTION"))
     parser.add_argument("--sim-bin", default=os.environ.get("ALICA_SIM_RUN", "alica_sim_run"))
     parser.add_argument("--plugin-path", action="append", default=[])
     parser.add_argument("--allowed-libraries", default=os.environ.get("ALICA_ALLOWED_LIBRARIES"))
@@ -623,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
         match_id=args.match_id,
         convex_site_url=args.convex_url,
         worker_token=args.token,
+        claim_id=args.claim_id or None,
         sim_bin=args.sim_bin,
         plugin_paths=_parse_plugin_paths(args.plugin_path, os.environ.get("ALICA_PLUGIN_PATH")),
         allowed_libraries=allowed_libs,
@@ -631,9 +696,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = run_match_job(config)
-    except MatchAlreadyHandledError as err:
-        sys.stderr.write(f"[match-worker] match {config.match_id} already handled: {err}\n")
+    except MatchAlreadyFinishedError as err:
+        sys.stderr.write(f"[match-worker] match {config.match_id} already finished: {err}\n")
         return 0
+    except MatchClaimConflictError as err:
+        sys.stderr.write(f"[match-worker] match {config.match_id} active claim conflict: {err}\n")
+        return 1
     except Exception as err:
         sys.stderr.write(f"[match-worker] match {config.match_id} failed: {err}\n")
         return 1

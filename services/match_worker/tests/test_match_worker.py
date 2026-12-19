@@ -9,11 +9,14 @@ from typing import Any
 import pytest
 
 from alica_match_worker.worker import (
+    MatchAlreadyFinishedError,
     MatchAlreadyHandledError,
+    MatchClaimConflictError,
     MatchJobValidationError,
     WorkerConfig,
     WorkerExecutionError,
     inspect_replay_file,
+    main as worker_main,
     run_match_job,
     validate_match_job,
 )
@@ -345,6 +348,113 @@ def test_worker_retries_transient_503_on_upload_and_complete(tmp_path: Path):
         thread.join(timeout=5)
 
 
+def test_worker_distinguishes_finished_409_from_active_claim_conflict_and_retries_lost_claim():
+    # Finished 409 -> MatchAlreadyFinishedError and CLI exit 0.
+    class FinishedServer(MockConvexServer):
+        def _make_handler(self):
+            outer = self
+
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                    pass
+
+                def do_POST(self) -> None:  # noqa: N802
+                    _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    body = json.dumps({"code": "already_finished", "status": "completed"}).encode("utf-8")
+                    self.send_response(409)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            return H
+
+    with FinishedServer(_sample_job()) as mock:
+        cfg = WorkerConfig(match_id="match_123", convex_site_url=mock.url, worker_token="worker-secret")
+        with pytest.raises(MatchAlreadyFinishedError):
+            run_match_job(cfg)
+        assert (
+            worker_main(["--match-id", "match_123", "--convex-url", mock.url, "--token", "worker-secret"]) == 0
+        )
+
+    # Active claim conflict 409 -> MatchClaimConflictError and CLI exit 1.
+    class ConflictServer(MockConvexServer):
+        def _make_handler(self):
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                    pass
+
+                def do_POST(self) -> None:  # noqa: N802
+                    _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    body = json.dumps({"code": "already_claimed", "status": "running"}).encode("utf-8")
+                    self.send_response(409)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            return H
+
+    with ConflictServer(_sample_job()) as mock:
+        cfg = WorkerConfig(match_id="match_123", convex_site_url=mock.url, worker_token="worker-secret")
+        with pytest.raises(MatchClaimConflictError):
+            run_match_job(cfg)
+        assert (
+            worker_main(["--match-id", "match_123", "--convex-url", mock.url, "--token", "worker-secret"]) == 1
+        )
+
+    # Lost claim response (connection dropped after backend recorded claimId):
+    # retry with same claimId receives 200 and job payload.
+    state: dict[str, Any] = {"claim_id": None, "calls": 0}
+    job = _sample_job()
+
+    class DropFirstClaimHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802
+            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+            state["calls"] += 1
+            cid = data.get("claimId")
+            if state["claim_id"] is None:
+                state["claim_id"] = cid
+                # Simulate backend committing claim, then HTTP 503/lost response before client receives it.
+                body = b'{"error":"gateway lost response"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            assert cid == state["claim_id"]
+            body = json.dumps(job).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), DropFirstClaimHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        from alica_match_worker.worker import ConvexWorkerClient
+
+        client = ConvexWorkerClient(
+            f"http://127.0.0.1:{srv.server_address[1]}",
+            "worker-secret",
+            max_retries=3,
+            retry_backoff_seconds=0.01,
+        )
+        claimed = client.claim_match("match_123", claim_id="exec-abc")
+        assert claimed["matchId"] == "match_123"
+        assert state["calls"] == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
 def test_end_to_end_with_real_alica_sim_run_and_compile_service():
     repo_root = Path(__file__).resolve().parents[3]
     sim_bin = repo_root / "install" / "bin" / "alica_sim_run"
@@ -400,23 +510,38 @@ roleset:
         ],
     }
 
-    with MockConvexServer(job) as mock:
-        cfg = WorkerConfig(
+    with MockConvexServer(job) as mock1, MockConvexServer(job) as mock2:
+        cfg1 = WorkerConfig(
             match_id="match_e2e",
-            convex_site_url=mock.url,
+            convex_site_url=mock1.url,
             worker_token="worker-secret",
             sim_bin=str(sim_bin),
             plugin_paths=(str(test_plugins),),
             timeout_seconds=30.0,
         )
-        completion = run_match_job(cfg)
+        cfg2 = WorkerConfig(
+            match_id="match_e2e",
+            convex_site_url=mock2.url,
+            worker_token="worker-secret",
+            sim_bin=str(sim_bin),
+            plugin_paths=(str(test_plugins),),
+            timeout_seconds=30.0,
+        )
+        completion1 = run_match_job(cfg1)
+        completion2 = run_match_job(cfg2)
 
-        assert completion["status"] == "completed"
-        assert completion["replayStorageId"] == "storage_abc123"
-        assert completion["ticks"] == 30
-        assert mock.uploaded_replay is not None
-        assert mock.completion_payload == completion
+        assert completion1["status"] == "completed"
+        assert completion1["replayStorageId"] == "storage_abc123"
+        assert completion1["ticks"] == 30
+        assert mock1.uploaded_replay is not None
+        assert mock2.uploaded_replay is not None
+        assert mock1.completion_payload == completion1
 
-        header = json.loads(mock.uploaded_replay.decode("utf-8").splitlines()[0])
+        # Independent worker runs on identical inputs must produce byte-identical replays & hashes.
+        assert mock1.uploaded_replay == mock2.uploaded_replay
+        assert completion1["replaySha256"] == completion2["replaySha256"]
+
+        header = json.loads(mock1.uploaded_replay.decode("utf-8").splitlines()[0])
+        assert header["match"]["teams"][0]["plans"] == ["team_0"]
         # Provenance hash written by alica_sim_run must match alica-compile-service's plansSha256 byte-for-byte!
         assert header["provenance"]["teams"]["Blue"]["plans"] == compiled["plansSha256"]

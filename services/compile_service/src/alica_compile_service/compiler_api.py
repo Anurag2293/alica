@@ -137,6 +137,8 @@ def _check_hosted_constraints(
         )
 
     seen_lower: dict[str, str] = {}
+    master_plan_count = 0
+    roleset_count = 0
     for doc in docs:
         data = doc.data if isinstance(doc.data, dict) else {}
         relpath = doc.relpath.replace(os.sep, "/")
@@ -181,6 +183,7 @@ def _check_hosted_constraints(
                 seen_lower[lowered] = relpath
 
         if doc.kind == "plan" and data.get("masterPlan") is True:
+            master_plan_count += 1
             plan_name = data.get("name", "")
             if not isinstance(plan_name, str) or not VALID_IDENT_RE.match(plan_name):
                 findings.append(
@@ -196,6 +199,7 @@ def _check_hosted_constraints(
                     )
                 )
         elif doc.kind == "roleset":
+            roleset_count += 1
             rs_name = data.get("name", "")
             if not isinstance(rs_name, str) or not VALID_IDENT_RE.match(rs_name):
                 findings.append(
@@ -240,6 +244,27 @@ def _check_hosted_constraints(
                         message=f"library '{lib}' is not allowed on this server",
                     )
                 )
+
+    if master_plan_count == 0:
+        findings.append(
+            Finding(
+                severity="error",
+                code="missing-master-plan",
+                file="",
+                where="",
+                message="a hosted team plan set must define at least one master plan",
+            )
+        )
+    if roleset_count == 0:
+        findings.append(
+            Finding(
+                severity="error",
+                code="missing-roleset",
+                file="",
+                where="",
+                message="a hosted team plan set must define at least one roleset",
+            )
+        )
 
     return findings
 
