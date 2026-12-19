@@ -911,7 +911,12 @@ class Compiler:
 
     @staticmethod
     def _is_finite_coord(value):
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
 
     def position(self, value, index, kind, where="layout"):
         if value is not None:

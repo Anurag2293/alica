@@ -331,11 +331,14 @@ def test_task_only_submission_is_not_playable():
 
 
 def test_malformed_layout_returns_compile_finding_instead_of_500():
+    huge_int = "9" * 400
     for bad_layout in (
         "Match:\n  states: [Active]\n",
         "Match:\n  states:\n    Active: [2026-12-20, 0]\n",
         "Match:\n  states:\n    Active: [.inf, 0]\n",
+        f"Match:\n  states:\n    Active: [{huge_int}, 0]\n",
         "Match:\n  transitions:\n    'Active -> Hold': [[true, 1]]\n",
+        f"Match:\n  transitions:\n    'Active -> Hold': [[{huge_int}, 1]]\n",
     ):
         res = compile_plan_files(
             {"team.alica.yaml": VALID_TEAM_YAML, "team.layout.yaml": bad_layout},
