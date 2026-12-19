@@ -64,6 +64,25 @@ jobs:
           npm test
           npm run typecheck
           npm run build
+  designer_test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/designer/package-lock.json
+      - name: Install, test and build @alica/designer
+        working-directory: packages/designer
+        run: |
+          npm ci
+          npm test
+          npm run typecheck
+          npm run build
   ROS2_build_test:
     runs-on: "${{ matrix.os }}"
     timeout-minutes: 15

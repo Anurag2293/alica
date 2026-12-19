@@ -6,3 +6,5 @@ log/
 **/*.pyc
 packages/viewer/node_modules/
 packages/viewer/dist/
+packages/designer/node_modules/
+packages/designer/dist/
