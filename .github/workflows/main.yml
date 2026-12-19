@@ -41,6 +41,10 @@ jobs:
         run: uv run pytest
         env:
           ALICA_LOAD_PLANS_REQUIRED: "1"
+      - name: Test hosted services
+        run: uv run --with pyyaml --with pytest pytest -v services/compile_service/tests services/match_worker/tests
+        env:
+          PYTHONPATH: tools/alicaplan/src:services/compile_service/src:services/match_worker/src
   viewer_test:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
