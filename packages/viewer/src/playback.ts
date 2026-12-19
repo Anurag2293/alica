@@ -129,6 +129,12 @@ export interface UsePlaybackOptions {
   initialSpeed?: number;
   autoPlay?: boolean;
   loop?: boolean;
+  /**
+   * Stable identity for the current replay (e.g. `replay.header`). When this
+   * changes, playback resets to the start; when frames are appended under the
+   * same identity (e.g. streaming snapshots), the cursor and play state stay.
+   */
+  replayKey?: unknown;
 }
 
 export interface PlaybackControls<TWorldFrame = Record<string, unknown>> {
@@ -151,6 +157,28 @@ export interface PlaybackControls<TWorldFrame = Record<string, unknown>> {
   setLoop: (loop: boolean) => void;
 }
 
+function isReplayReset<TWorldFrame>(
+  prevKey: unknown,
+  nextKey: unknown,
+  hasKey: boolean,
+  prevFrames: readonly ReplayFrame<TWorldFrame>[],
+  nextFrames: readonly ReplayFrame<TWorldFrame>[]
+): boolean {
+  if (hasKey) {
+    return prevKey !== nextKey;
+  }
+  if (prevFrames === nextFrames) {
+    return false;
+  }
+  if (prevFrames.length === 0) {
+    return false;
+  }
+  if (nextFrames.length < prevFrames.length) {
+    return true;
+  }
+  return nextFrames[0] !== prevFrames[0];
+}
+
 export function usePlayback<TWorldFrame = Record<string, unknown>>(
   frames: readonly ReplayFrame<TWorldFrame>[],
   options: UsePlaybackOptions = {}
@@ -159,12 +187,15 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     initialSpeed = 1,
     autoPlay = false,
     loop: initialLoop = false,
+    replayKey,
   } = options;
+  const hasReplayKey = options.replayKey !== undefined;
 
   const startTime = frames.length > 0 ? frames[0]!.t : 0;
   const endTime = frames.length > 0 ? frames[frames.length - 1]!.t : 0;
 
   const [time, setTime] = useState<number>(startTime);
+  const [pinnedFrameIndex, setPinnedFrameIndex] = useState<number | null>(null);
   const [playing, setPlaying] = useState<boolean>(
     Boolean(autoPlay && frames.length > 1 && endTime > startTime)
   );
@@ -174,30 +205,54 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
   const [loop, setLoop] = useState<boolean>(Boolean(initialLoop));
 
   const timeRef = useRef(time);
-  timeRef.current = time;
-
+  const pinnedRef = useRef(pinnedFrameIndex);
   const speedRef = useRef(speed);
   speedRef.current = speed;
-
   const loopRef = useRef(loop);
   loopRef.current = loop;
 
-  // Reset cursor when a different replay's frames array is loaded.
   const prevFramesRef = useRef(frames);
-  const framesChanged = prevFramesRef.current !== frames;
-  const effectiveTime = framesChanged
+  const prevKeyRef = useRef(replayKey);
+  const replayChanged = isReplayReset(
+    prevKeyRef.current,
+    replayKey,
+    hasReplayKey,
+    prevFramesRef.current,
+    frames
+  );
+
+  const effectiveTime = replayChanged
     ? startTime
     : Math.max(startTime, Math.min(endTime, time));
+  const effectivePinned =
+    replayChanged ||
+    pinnedFrameIndex === null ||
+    pinnedFrameIndex < 0 ||
+    pinnedFrameIndex >= frames.length
+      ? null
+      : pinnedFrameIndex;
+
   timeRef.current = effectiveTime;
+  pinnedRef.current = effectivePinned;
 
   useEffect(() => {
-    if (prevFramesRef.current !== frames) {
-      prevFramesRef.current = frames;
+    const changed = isReplayReset(
+      prevKeyRef.current,
+      replayKey,
+      hasReplayKey,
+      prevFramesRef.current,
+      frames
+    );
+    prevFramesRef.current = frames;
+    prevKeyRef.current = replayKey;
+    if (changed) {
       timeRef.current = startTime;
+      pinnedRef.current = null;
       setTime(startTime);
+      setPinnedFrameIndex(null);
       setPlaying(Boolean(autoPlay && frames.length > 1 && endTime > startTime));
     }
-  }, [frames, startTime, endTime, autoPlay]);
+  }, [frames, replayKey, hasReplayKey, startTime, endTime, autoPlay]);
 
   useEffect(() => {
     if (!playing || frames.length <= 1 || endTime <= startTime) {
@@ -224,6 +279,8 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         loopRef.current
       );
       timeRef.current = stepped.time;
+      pinnedRef.current = null;
+      setPinnedFrameIndex(null);
       setTime(stepped.time);
       if (stepped.playing) {
         rafId = requestAnimationFrame(tick);
@@ -243,6 +300,8 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       }
       const clamped = Math.max(startTime, Math.min(endTime, nextTime));
       timeRef.current = clamped;
+      pinnedRef.current = null;
+      setPinnedFrameIndex(null);
       setTime(clamped);
     },
     [startTime, endTime]
@@ -259,6 +318,8 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       );
       const nextTime = frames[clampedIdx]!.t;
       timeRef.current = nextTime;
+      pinnedRef.current = clampedIdx;
+      setPinnedFrameIndex(clampedIdx);
       setTime(nextTime);
     },
     [frames]
@@ -270,14 +331,23 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         return;
       }
       setPlaying(false);
-      const current = sampleReplayAtTime(frames, timeRef.current);
-      const baseIndex = current ? current.frameIndex : 0;
+      const currentSample = sampleReplayAtTime(frames, timeRef.current);
+      const baseIndex =
+        pinnedRef.current !== null &&
+        pinnedRef.current >= 0 &&
+        pinnedRef.current < frames.length
+          ? pinnedRef.current
+          : currentSample
+          ? currentSample.frameIndex
+          : 0;
       const targetIndex = Math.max(
         0,
         Math.min(frames.length - 1, baseIndex + Math.trunc(delta))
       );
       const nextTime = frames[targetIndex]!.t;
       timeRef.current = nextTime;
+      pinnedRef.current = targetIndex;
+      setPinnedFrameIndex(targetIndex);
       setTime(nextTime);
     },
     [frames]
@@ -291,6 +361,8 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       timeRef.current = startTime;
       setTime(startTime);
     }
+    pinnedRef.current = null;
+    setPinnedFrameIndex(null);
     setPlaying(true);
   }, [frames.length, startTime, endTime]);
 
@@ -310,20 +382,28 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
         timeRef.current = startTime;
         setTime(startTime);
       }
+      pinnedRef.current = null;
+      setPinnedFrameIndex(null);
       return true;
     });
   }, [frames.length, startTime, endTime]);
 
   const restart = useCallback(() => {
     timeRef.current = startTime;
+    const idx = frames.length > 0 ? 0 : null;
+    pinnedRef.current = idx;
+    setPinnedFrameIndex(idx);
     setTime(startTime);
-  }, [startTime]);
+  }, [frames.length, startTime]);
 
   const jumpToEnd = useCallback(() => {
     setPlaying(false);
     timeRef.current = endTime;
+    const idx = frames.length > 0 ? frames.length - 1 : null;
+    pinnedRef.current = idx;
+    setPinnedFrameIndex(idx);
     setTime(endTime);
-  }, [endTime]);
+  }, [frames.length, endTime]);
 
   const setSpeed = useCallback((nextSpeed: number) => {
     if (Number.isFinite(nextSpeed) && nextSpeed > 0) {
@@ -331,10 +411,20 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     }
   }, []);
 
-  const sample = useMemo(
-    () => sampleReplayAtTime(frames, effectiveTime),
-    [frames, effectiveTime]
-  );
+  const sample = useMemo(() => {
+    if (effectivePinned !== null && frames[effectivePinned] !== undefined) {
+      const frame = frames[effectivePinned]!;
+      return {
+        time: frame.t,
+        frameIndex: effectivePinned,
+        nextFrameIndex: effectivePinned,
+        alpha: 0,
+        frame,
+        nextFrame: frame,
+      };
+    }
+    return sampleReplayAtTime(frames, effectiveTime);
+  }, [frames, effectiveTime, effectivePinned]);
 
   return {
     time: effectiveTime,

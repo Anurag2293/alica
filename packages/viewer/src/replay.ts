@@ -19,7 +19,8 @@ export interface ReplayProvenance {
 
 export interface ReplayPlayerConfig {
   name: string;
-  id: number;
+  /** Exact decimal int64 player ID preserved from the raw JSON token. */
+  id: string;
   params?: unknown;
   local?: Record<string, unknown>;
 }
@@ -38,7 +39,8 @@ export interface ReplayMatchConfig {
     plugin: string;
     params?: unknown;
   };
-  seed: number;
+  /** Exact decimal uint64 seed preserved from the raw JSON token. */
+  seed: string;
   dt: number;
   duration: number;
   recordEvery: number;
@@ -90,9 +92,18 @@ export interface ReplayParseOptions<
   TWorldFrame = Record<string, unknown>,
   TWorldResult = Record<string, unknown>
 > {
-  parseWorldHeader?: (raw: Record<string, unknown>) => TWorldHeader;
-  parseWorldFrame?: (raw: Record<string, unknown>) => TWorldFrame;
-  parseWorldResult?: (raw: Record<string, unknown>) => TWorldResult;
+  parseWorldHeader?: (
+    raw: Record<string, unknown>,
+    rawLine: string
+  ) => TWorldHeader;
+  parseWorldFrame?: (
+    raw: Record<string, unknown>,
+    rawLine: string
+  ) => TWorldFrame;
+  parseWorldResult?: (
+    raw: Record<string, unknown>,
+    rawLine: string
+  ) => TWorldResult;
   requireResult?: boolean;
 }
 
@@ -105,6 +116,10 @@ export class ReplayParseError extends Error {
     this.line = line;
   }
 }
+
+const MAX_UINT64 = 18446744073709551615n;
+const MIN_INT64 = -9223372036854775808n;
+const MAX_INT64 = 9223372036854775807n;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -143,6 +158,226 @@ function asString(value: unknown, field: string, line: number): string {
   return value;
 }
 
+function parseExactUint64(
+  raw: string | undefined,
+  field: string,
+  line: number
+): string {
+  if (raw === undefined || !/^(?:0|[1-9]\d*)$/.test(raw)) {
+    throw new ReplayParseError(
+      `expected unsigned 64-bit integer for '${field}'`,
+      line
+    );
+  }
+  const big = BigInt(raw);
+  if (big < 0n || big > MAX_UINT64) {
+    throw new ReplayParseError(`'${field}' out of uint64 range (${raw})`, line);
+  }
+  return raw;
+}
+
+function parseExactInt64(
+  raw: string | undefined,
+  field: string,
+  line: number
+): string {
+  if (raw === undefined || !/^-?(?:0|[1-9]\d*)$/.test(raw)) {
+    throw new ReplayParseError(`expected 64-bit integer for '${field}'`, line);
+  }
+  const normalized = raw === "-0" ? "0" : raw;
+  const big = BigInt(normalized);
+  if (big < MIN_INT64 || big > MAX_INT64) {
+    throw new ReplayParseError(`'${field}' out of int64 range (${raw})`, line);
+  }
+  return normalized;
+}
+
+interface HeaderRawNumbers {
+  seed?: string;
+  playerIds: Map<string, string>;
+}
+
+/**
+ * Walks an already-validated JSON line and captures exact raw number literals
+ * at specific JSON paths so 64-bit integers do not lose precision in JSON.parse.
+ */
+function extractHeaderRawNumbers(line: string): HeaderRawNumbers {
+  const result: HeaderRawNumbers = { playerIds: new Map<string, string>() };
+  const len = line.length;
+  let pos = 0;
+
+  const skipWs = () => {
+    while (pos < len) {
+      const ch = line.charCodeAt(pos);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readString = (): string => {
+    const start = pos;
+    pos += 1; // opening quote
+    while (pos < len) {
+      const ch = line.charCodeAt(pos);
+      if (ch === 92) {
+        pos += 2; // escaped char
+      } else if (ch === 34) {
+        pos += 1;
+        return JSON.parse(line.slice(start, pos)) as string;
+      } else {
+        pos += 1;
+      }
+    }
+    return "";
+  };
+
+  const readNumberToken = (): string => {
+    const start = pos;
+    while (pos < len) {
+      const ch = line.charCodeAt(pos);
+      if (
+        (ch >= 48 && ch <= 57) ||
+        ch === 45 ||
+        ch === 43 ||
+        ch === 46 ||
+        ch === 101 ||
+        ch === 69
+      ) {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+    return line.slice(start, pos);
+  };
+
+  const path: (string | number)[] = [];
+
+  const isSeedPath = (): boolean =>
+    path.length === 2 && path[0] === "match" && path[1] === "seed";
+
+  const playerIdKey = (): string | null => {
+    if (
+      path.length === 6 &&
+      path[0] === "match" &&
+      path[1] === "teams" &&
+      typeof path[2] === "number" &&
+      path[3] === "players" &&
+      typeof path[4] === "number" &&
+      path[5] === "id"
+    ) {
+      return `${path[2]}:${path[4]}`;
+    }
+    return null;
+  };
+
+  const walkValue = (): void => {
+    skipWs();
+    if (pos >= len) {
+      return;
+    }
+    if (path.length === 1 && path[0] === "match") {
+      result.seed = undefined;
+      result.playerIds.clear();
+    } else if (
+      path.length === 2 &&
+      path[0] === "match" &&
+      path[1] === "teams"
+    ) {
+      result.playerIds.clear();
+    } else if (isSeedPath()) {
+      result.seed = undefined;
+    } else {
+      const key = playerIdKey();
+      if (key !== null) {
+        result.playerIds.delete(key);
+      }
+    }
+    const ch = line.charCodeAt(pos);
+    if (ch === 123) {
+      // '{'
+      pos += 1;
+      skipWs();
+      if (pos < len && line.charCodeAt(pos) === 125) {
+        pos += 1;
+        return;
+      }
+      while (pos < len) {
+        skipWs();
+        const key = readString();
+        skipWs();
+        if (pos < len && line.charCodeAt(pos) === 58) {
+          pos += 1;
+        }
+        path.push(key);
+        walkValue();
+        path.pop();
+        skipWs();
+        if (pos < len && line.charCodeAt(pos) === 44) {
+          pos += 1;
+        } else if (pos < len && line.charCodeAt(pos) === 125) {
+          pos += 1;
+          return;
+        } else {
+          return;
+        }
+      }
+    } else if (ch === 91) {
+      // '['
+      pos += 1;
+      skipWs();
+      if (pos < len && line.charCodeAt(pos) === 93) {
+        pos += 1;
+        return;
+      }
+      let index = 0;
+      while (pos < len) {
+        path.push(index);
+        walkValue();
+        path.pop();
+        index += 1;
+        skipWs();
+        if (pos < len && line.charCodeAt(pos) === 44) {
+          pos += 1;
+        } else if (pos < len && line.charCodeAt(pos) === 93) {
+          pos += 1;
+          return;
+        } else {
+          return;
+        }
+      }
+    } else if (ch === 34) {
+      // '"'
+      readString();
+    } else if (ch === 116) {
+      // true
+      pos += 4;
+    } else if (ch === 102) {
+      // false
+      pos += 5;
+    } else if (ch === 110) {
+      // null
+      pos += 4;
+    } else {
+      const token = readNumberToken();
+      if (isSeedPath()) {
+        result.seed = token;
+      } else {
+        const key = playerIdKey();
+        if (key !== null) {
+          result.playerIds.set(key, token);
+        }
+      }
+    }
+  };
+
+  walkValue();
+  return result;
+}
+
 function parseLibraryProvenance(
   raw: unknown,
   field: string,
@@ -157,7 +392,11 @@ function parseLibraryProvenance(
   };
 }
 
-function parseMatchConfig(raw: unknown, line: number): ReplayMatchConfig {
+function parseMatchConfig(
+  raw: unknown,
+  rawNumbers: HeaderRawNumbers,
+  line: number
+): ReplayMatchConfig {
   if (!isRecord(raw)) {
     throw new ReplayParseError("expected object for 'match'", line);
   }
@@ -165,7 +404,7 @@ function parseMatchConfig(raw: unknown, line: number): ReplayMatchConfig {
     throw new ReplayParseError("expected object for 'match.world'", line);
   }
   const plugin = asString(raw.world.plugin, "match.world.plugin", line);
-  const seed = asFiniteNumber(raw.seed, "match.seed", line);
+  const seed = parseExactUint64(rawNumbers.seed, "match.seed", line);
   const dt = asFiniteNumber(raw.dt, "match.dt", line);
   if (dt <= 0) {
     throw new ReplayParseError("'match.dt' must be positive", line);
@@ -207,9 +446,14 @@ function parseMatchConfig(raw: unknown, line: number): ReplayMatchConfig {
           line
         );
       }
+      const id = parseExactInt64(
+        rawNumbers.playerIds.get(`${ti}:${pi}`),
+        `match.teams[${ti}].players[${pi}].id`,
+        line
+      );
       return {
         name: asString(p.name, `match.teams[${ti}].players[${pi}].name`, line),
-        id: asFiniteNumber(p.id, `match.teams[${ti}].players[${pi}].id`, line),
+        id,
         params: p.params,
         local: isRecord(p.local) ? p.local : undefined,
       };
@@ -268,7 +512,7 @@ function parseProvenance(raw: unknown, line: number): ReplayProvenance {
   if (!isRecord(raw.teams)) {
     throw new ReplayParseError("expected object for 'provenance.teams'", line);
   }
-  const teams: Record<string, ReplayTeamProvenance> = {};
+  const teams = Object.create(null) as Record<string, ReplayTeamProvenance>;
   for (const [teamName, teamProv] of Object.entries(raw.teams)) {
     if (!isRecord(teamProv)) {
       throw new ReplayParseError(
@@ -287,7 +531,10 @@ function parseProvenance(raw: unknown, line: number): ReplayProvenance {
         line
       );
     }
-    const libraries: Record<string, ReplayLibraryProvenance> = {};
+    const libraries = Object.create(null) as Record<
+      string,
+      ReplayLibraryProvenance
+    >;
     for (const [libName, libProv] of Object.entries(teamProv.libraries)) {
       libraries[libName] = parseLibraryProvenance(
         libProv,
@@ -365,7 +612,7 @@ export class ReplayBuilder<
     }
 
     if (this.header === null) {
-      this.header = this.parseHeaderObject(parsed, lineNo);
+      this.header = this.parseHeaderObject(parsed, line, lineNo);
       return;
     }
 
@@ -388,7 +635,7 @@ export class ReplayBuilder<
       let worldResult: TWorldResult;
       try {
         worldResult = this.options.parseWorldResult
-          ? this.options.parseWorldResult(parsed.result)
+          ? this.options.parseWorldResult(parsed.result, line)
           : (parsed.result as TWorldResult);
       } catch (err) {
         throw wrapWorldParserError(err, lineNo);
@@ -421,7 +668,7 @@ export class ReplayBuilder<
     let worldFrame: TWorldFrame;
     try {
       worldFrame = this.options.parseWorldFrame
-        ? this.options.parseWorldFrame(parsed)
+        ? this.options.parseWorldFrame(parsed, line)
         : (parsed as TWorldFrame);
     } catch (err) {
       throw wrapWorldParserError(err, lineNo);
@@ -473,6 +720,7 @@ export class ReplayBuilder<
 
   private parseHeaderObject(
     raw: Record<string, unknown>,
+    rawLine: string,
     line: number
   ): ReplayHeader<TWorldHeader> {
     const format = asString(raw.format, "format", line);
@@ -489,7 +737,8 @@ export class ReplayBuilder<
         line
       );
     }
-    const match = parseMatchConfig(raw.match, line);
+    const rawNumbers = extractHeaderRawNumbers(rawLine);
+    const match = parseMatchConfig(raw.match, rawNumbers, line);
     const provenance = parseProvenance(raw.provenance, line);
     if (!isRecord(raw.world)) {
       throw new ReplayParseError("expected object for 'world'", line);
@@ -504,7 +753,7 @@ export class ReplayBuilder<
     let worldExtras: TWorldHeader;
     try {
       worldExtras = this.options.parseWorldHeader
-        ? this.options.parseWorldHeader(raw.world)
+        ? this.options.parseWorldHeader(raw.world, rawLine)
         : (raw.world as TWorldHeader);
     } catch (err) {
       throw wrapWorldParserError(err, line);

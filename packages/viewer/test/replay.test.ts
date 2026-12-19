@@ -161,4 +161,49 @@ describe("parseReplay", () => {
       })
     ).toThrow(/Replay line 2: missing ball/);
   });
+
+  it("preserves exact 64-bit seed and player IDs even when params contain a seed key", () => {
+    const rawHeader =
+      '{"format":"alica-sim-replay","version":1,"match":{' +
+      '"world":{"plugin":"p","params":{"seed":999,"nested":{"seed":"fake"}}},' +
+      '"seed":12345678901234567891,"dt":0.01,"duration":10,"recordEvery":1,' +
+      '"teams":[' +
+      '{"name":"Blue","players":[{"name":"b1","id":9007199254740992}]},' +
+      '{"name":"Red","players":[{"name":"r1","id":9007199254740993}]}' +
+      "]}," +
+      '"provenance":{"alicaSim":{"version":"0.1.0","build":"abc"},"teams":{' +
+      '"Blue":{"plans":"1111","libraries":{}},' +
+      '"Red":{"plans":"2222","libraries":{}}' +
+      '}},"world":{"name":"w","rulesVersion":"1"}}';
+    const replay = parseReplay(rawHeader);
+    expect(replay.header.match.seed).toBe("12345678901234567891");
+    expect(replay.header.match.teams[0]!.players[0]!.id).toBe(
+      "9007199254740992"
+    );
+    expect(replay.header.match.teams[1]!.players[0]!.id).toBe(
+      "9007199254740993"
+    );
+  });
+
+  it("stores __proto__ team and library provenance as own entries", () => {
+    const rawHeader =
+      '{"format":"alica-sim-replay","version":1,"match":{' +
+      '"world":{"plugin":"p"},"seed":1,"dt":0.01,"duration":10,"recordEvery":1,' +
+      '"teams":[{"name":"__proto__","players":[{"name":"p1","id":1}]}]},' +
+      '"provenance":{"alicaSim":{"version":"0.1.0","build":"abc"},"teams":{' +
+      '"__proto__":{"plans":"deadbeefcafebabe","libraries":{"__proto__":{"path":"/lib.so","sha256":"abcd"}}}' +
+      '}},"world":{"name":"w","rulesVersion":"1"}}';
+    const replay = parseReplay(rawHeader);
+    expect(Object.keys(replay.header.provenance.teams)).toEqual(["__proto__"]);
+    expect(replay.header.provenance.teams["__proto__"]!.plans).toBe(
+      "deadbeefcafebabe"
+    );
+    expect(
+      Object.keys(replay.header.provenance.teams["__proto__"]!.libraries)
+    ).toEqual(["__proto__"]);
+    expect(
+      replay.header.provenance.teams["__proto__"]!.libraries["__proto__"]!
+        .sha256
+    ).toBe("abcd");
+  });
 });

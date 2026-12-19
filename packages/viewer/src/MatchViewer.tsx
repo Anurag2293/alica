@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { PLAYBACK_SPEEDS, formatClock, usePlayback } from "./playback.js";
 import type {
   PlaybackControls,
@@ -80,6 +80,7 @@ export function MatchViewer<
     initialSpeed,
     autoPlay,
     loop,
+    replayKey: replay.header,
   });
   const [showInfo, setShowInfo] = useState(false);
 
@@ -89,17 +90,11 @@ export function MatchViewer<
     controls,
   };
 
-  const controlsRef = useRef(controls);
-  controlsRef.current = controls;
-  const speedsRef = useRef(speeds);
-  speedsRef.current = speeds;
-
-  useEffect(() => {
-    if (!enableKeyboardShortcuts) {
-      return;
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>) => {
+      if (!enableKeyboardShortcuts) {
+        return;
+      }
       if (event.metaKey || event.ctrlKey || event.altKey) {
         return;
       }
@@ -109,52 +104,48 @@ export function MatchViewer<
       const isButton =
         event.target instanceof HTMLElement &&
         event.target.tagName === "BUTTON";
-      const activeControls = controlsRef.current;
-      const activeSpeeds = speedsRef.current;
 
       if (event.key === " " && !isButton) {
         event.preventDefault();
-        activeControls.togglePlay();
+        controls.togglePlay();
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
         if (event.shiftKey) {
-          activeControls.pause();
-          activeControls.seek(activeControls.time - 5);
+          controls.pause();
+          controls.seek(controls.time - 5);
         } else {
-          activeControls.stepFrame(-1);
+          controls.stepFrame(-1);
         }
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
         if (event.shiftKey) {
-          activeControls.pause();
-          activeControls.seek(activeControls.time + 5);
+          controls.pause();
+          controls.seek(controls.time + 5);
         } else {
-          activeControls.stepFrame(1);
+          controls.stepFrame(1);
         }
       } else if (event.key === "Home") {
         event.preventDefault();
-        activeControls.restart();
+        controls.restart();
       } else if (event.key === "End") {
         event.preventDefault();
-        activeControls.jumpToEnd();
+        controls.jumpToEnd();
       } else if (event.key === "[") {
-        const idx = activeSpeeds.indexOf(activeControls.speed);
+        const idx = speeds.indexOf(controls.speed);
         if (idx > 0) {
           event.preventDefault();
-          activeControls.setSpeed(activeSpeeds[idx - 1]!);
+          controls.setSpeed(speeds[idx - 1]!);
         }
       } else if (event.key === "]") {
-        const idx = activeSpeeds.indexOf(activeControls.speed);
-        if (idx >= 0 && idx < activeSpeeds.length - 1) {
+        const idx = speeds.indexOf(controls.speed);
+        if (idx >= 0 && idx < speeds.length - 1) {
           event.preventDefault();
-          activeControls.setSpeed(activeSpeeds[idx + 1]!);
+          controls.setSpeed(speeds[idx + 1]!);
         }
       }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [enableKeyboardShortcuts]);
+    },
+    [enableKeyboardShortcuts, controls, speeds]
+  );
 
   const span = controls.endTime - controls.startTime;
   const canPlay = replay.frames.length > 1 && span > 0;
@@ -164,6 +155,8 @@ export function MatchViewer<
     <section
       className={className ? `alica-viewer ${className}` : "alica-viewer"}
       aria-label={title ?? "Match viewer"}
+      tabIndex={enableKeyboardShortcuts ? 0 : undefined}
+      onKeyDown={handleKeyDown}
     >
       <div className="alica-viewer__header">
         <div className="alica-viewer__header-main">
