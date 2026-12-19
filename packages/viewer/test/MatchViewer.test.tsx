@@ -1,5 +1,12 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { createPortal } from "react-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MatchViewer } from "../src/MatchViewer.js";
 import { ReplayBuilder, parseReplay } from "../src/replay.js";
 
@@ -287,5 +294,231 @@ describe("MatchViewer", () => {
       />
     );
     expect(screen.getByTestId("stage").textContent).toBe("second-start");
+  });
+
+  it("starts autoPlay once a streamed replay grows from 0 or 1 frames to playable", () => {
+    const builder = new ReplayBuilder();
+    builder.pushLine(
+      JSON.stringify({
+        format: "alica-sim-replay",
+        version: 1,
+        match: {
+          world: { plugin: "demo_world" },
+          seed: 5,
+          dt: 0.1,
+          duration: 1.0,
+          recordEvery: 1,
+          teams: [{ name: "Blue", players: [{ name: "b1", id: 1 }] }],
+        },
+        provenance: {
+          alicaSim: { version: "0.1.0", build: "abc" },
+          teams: { Blue: { plans: "aaaa", libraries: {} } },
+        },
+        world: { name: "demo", rulesVersion: "0.1.0" },
+      })
+    );
+
+    const { rerender } = render(
+      <MatchViewer
+        replay={builder.snapshot()!}
+        autoPlay
+        renderStage={({ sample }) => (
+          <span data-testid="tick">{sample?.frame.tick ?? -1}</span>
+        )}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Play" })).toBeTruthy();
+
+    builder.pushLine(JSON.stringify({ t: 0, tick: 0 }));
+    rerender(
+      <MatchViewer
+        replay={builder.snapshot()!}
+        autoPlay
+        renderStage={({ sample }) => (
+          <span data-testid="tick">{sample?.frame.tick ?? -1}</span>
+        )}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Play" })).toBeTruthy();
+
+    builder.pushLine(JSON.stringify({ t: 0.5, tick: 5 }));
+    rerender(
+      <MatchViewer
+        replay={builder.snapshot()!}
+        autoPlay
+        renderStage={({ sample }) => (
+          <span data-testid="tick">{sample?.frame.tick ?? -1}</span>
+        )}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+  });
+
+  it("advances playback smoothly even when new snapshots arrive every animation frame", () => {
+    const callbacks = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextId++;
+        callbacks.set(id, cb);
+        return id;
+      });
+    const cancelSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        callbacks.delete(id);
+      });
+
+    try {
+      const builder = new ReplayBuilder();
+      builder.pushLine(
+        JSON.stringify({
+          format: "alica-sim-replay",
+          version: 1,
+          match: {
+            world: { plugin: "demo_world" },
+            seed: 5,
+            dt: 0.1,
+            duration: 2.0,
+            recordEvery: 1,
+            teams: [{ name: "Blue", players: [{ name: "b1", id: 1 }] }],
+          },
+          provenance: {
+            alicaSim: { version: "0.1.0", build: "abc" },
+            teams: { Blue: { plans: "aaaa", libraries: {} } },
+          },
+          world: { name: "demo", rulesVersion: "0.1.0" },
+        })
+      );
+      builder.pushLine(JSON.stringify({ t: 0, tick: 0 }));
+      builder.pushLine(JSON.stringify({ t: 0.1, tick: 1 }));
+
+      const { rerender } = render(
+        <MatchViewer
+          replay={builder.snapshot()!}
+          autoPlay
+          renderStage={({ controls }) => (
+            <span data-testid="time">{controls.time.toFixed(3)}</span>
+          )}
+        />
+      );
+
+      let now = 1000;
+      for (let i = 2; i <= 7; i += 1) {
+        act(() => {
+          const pending = Array.from(callbacks.entries());
+          callbacks.clear();
+          for (const [, cb] of pending) {
+            cb(now);
+          }
+        });
+        now += 50;
+        builder.pushLine(JSON.stringify({ t: i * 0.1, tick: i }));
+        rerender(
+          <MatchViewer
+            replay={builder.snapshot()!}
+            autoPlay
+            renderStage={({ controls }) => (
+              <span data-testid="time">{controls.time.toFixed(3)}</span>
+            )}
+          />
+        );
+      }
+
+      expect(Number(screen.getByTestId("time").textContent)).toBeGreaterThan(
+        0.2
+      );
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("ignores key events bubbling from a portaled dialog and supports stage click / single-viewer shortcuts", () => {
+    render(
+      <MatchViewer
+        replay={SAMPLE_REPLAY}
+        title="PortalViewer"
+        renderStage={({ sample }) => (
+          <div data-testid="stage-box">tick {sample?.frame.tick}</div>
+        )}
+        renderSidebar={() =>
+          createPortal(
+            <div role="dialog">
+              <button type="button">Close portal</button>
+            </div>,
+            document.body
+          )
+        }
+      />
+    );
+
+    // Single viewer right after mount with body focused: Space/ArrowRight work.
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.getByTestId("stage-box").textContent).toBe("tick 1");
+
+    // Focused button inside a portal must not trigger viewer shortcuts or preventDefault.
+    const closeBtn = screen.getByRole("button", { name: "Close portal" });
+    closeBtn.focus();
+    const portalEv = new KeyboardEvent("keydown", {
+      key: "End",
+      bubbles: true,
+      cancelable: true,
+    });
+    closeBtn.dispatchEvent(portalEv);
+    expect(portalEv.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("stage-box").textContent).toBe("tick 1");
+
+    // Clicking the stage focuses the viewer section so shortcuts work again.
+    fireEvent.mouseDown(screen.getByTestId("stage-box"));
+    expect(document.activeElement).toBe(
+      screen.getByRole("region", { name: "PortalViewer" })
+    );
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(screen.getByTestId("stage-box").textContent).toBe("tick 2");
+  });
+
+  it("does not jump off a pinned shared-timestamp frame when pressing Play", () => {
+    const dupReplay = parseReplay(
+      [
+        JSON.stringify({
+          format: "alica-sim-replay",
+          version: 1,
+          match: {
+            world: { plugin: "demo_world" },
+            seed: 1,
+            dt: 0.1,
+            duration: 1.0,
+            recordEvery: 1,
+            teams: [{ name: "Blue", players: [{ name: "b1", id: 1 }] }],
+          },
+          provenance: {
+            alicaSim: { version: "0.1.0", build: "abc" },
+            teams: { Blue: { plans: "aaaa", libraries: {} } },
+          },
+          world: { name: "demo", rulesVersion: "0.1.0" },
+        }),
+        JSON.stringify({ t: 0, tick: 0 }),
+        JSON.stringify({ t: 0.5, tick: 1 }),
+        JSON.stringify({ t: 0.5, tick: 2 }),
+        JSON.stringify({ t: 1.0, tick: 3 }),
+      ].join("\n")
+    );
+
+    render(
+      <MatchViewer
+        replay={dupReplay}
+        renderStage={({ sample }) => (
+          <span data-testid="tick">{sample?.frame.tick}</span>
+        )}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Step forward" }));
+    expect(screen.getByTestId("tick").textContent).toBe("1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    expect(screen.getByTestId("tick").textContent).toBe("1");
   });
 });

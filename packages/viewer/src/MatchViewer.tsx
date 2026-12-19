@@ -1,5 +1,9 @@
-import { useCallback, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  ReactNode,
+} from "react";
 import { PLAYBACK_SPEEDS, formatClock, usePlayback } from "./playback.js";
 import type {
   PlaybackControls,
@@ -54,6 +58,21 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
+function isInteractiveTarget(
+  target: EventTarget | null,
+  root: HTMLElement
+): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const interactive = target.closest(
+    'button, a, input, textarea, select, [contenteditable="true"], [tabindex]'
+  );
+  return interactive !== null && interactive !== root;
+}
+
+const activeShortcutViewers = new Set<HTMLElement>();
+
 function shortHash(hash: string): string {
   return hash.length > 12 ? hash.slice(0, 12) : hash;
 }
@@ -83,6 +102,11 @@ export function MatchViewer<
     replayKey: replay.header,
   });
   const [showInfo, setShowInfo] = useState(false);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const controlsRef = useRef(controls);
+  controlsRef.current = controls;
+  const speedsRef = useRef(speeds);
+  speedsRef.current = speeds;
 
   const ctx: StageRenderContext<TWorldHeader, TWorldFrame, TWorldResult> = {
     replay,
@@ -90,11 +114,19 @@ export function MatchViewer<
     controls,
   };
 
-  const handleKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLElement>) => {
-      if (!enableKeyboardShortcuts) {
-        return;
-      }
+  const applyShortcut = useCallback(
+    (
+      event: Pick<
+        KeyboardEvent,
+        | "key"
+        | "metaKey"
+        | "ctrlKey"
+        | "altKey"
+        | "shiftKey"
+        | "target"
+        | "preventDefault"
+      >
+    ) => {
       if (event.metaKey || event.ctrlKey || event.altKey) {
         return;
       }
@@ -104,48 +136,114 @@ export function MatchViewer<
       const isButton =
         event.target instanceof HTMLElement &&
         event.target.tagName === "BUTTON";
+      const activeControls = controlsRef.current;
+      const activeSpeeds = speedsRef.current;
 
       if (event.key === " " && !isButton) {
         event.preventDefault();
-        controls.togglePlay();
+        activeControls.togglePlay();
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
         if (event.shiftKey) {
-          controls.pause();
-          controls.seek(controls.time - 5);
+          activeControls.pause();
+          activeControls.seek(activeControls.time - 5);
         } else {
-          controls.stepFrame(-1);
+          activeControls.stepFrame(-1);
         }
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
         if (event.shiftKey) {
-          controls.pause();
-          controls.seek(controls.time + 5);
+          activeControls.pause();
+          activeControls.seek(activeControls.time + 5);
         } else {
-          controls.stepFrame(1);
+          activeControls.stepFrame(1);
         }
       } else if (event.key === "Home") {
         event.preventDefault();
-        controls.restart();
+        activeControls.restart();
       } else if (event.key === "End") {
         event.preventDefault();
-        controls.jumpToEnd();
+        activeControls.jumpToEnd();
       } else if (event.key === "[") {
-        const idx = speeds.indexOf(controls.speed);
+        const idx = activeSpeeds.indexOf(activeControls.speed);
         if (idx > 0) {
           event.preventDefault();
-          controls.setSpeed(speeds[idx - 1]!);
+          activeControls.setSpeed(activeSpeeds[idx - 1]!);
         }
       } else if (event.key === "]") {
-        const idx = speeds.indexOf(controls.speed);
-        if (idx >= 0 && idx < speeds.length - 1) {
+        const idx = activeSpeeds.indexOf(activeControls.speed);
+        if (idx >= 0 && idx < activeSpeeds.length - 1) {
           event.preventDefault();
-          controls.setSpeed(speeds[idx + 1]!);
+          activeControls.setSpeed(activeSpeeds[idx + 1]!);
         }
       }
     },
-    [enableKeyboardShortcuts, controls, speeds]
+    []
   );
+
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>) => {
+      if (!enableKeyboardShortcuts) {
+        return;
+      }
+      if (
+        !(event.target instanceof Node) ||
+        !event.currentTarget.contains(event.target)
+      ) {
+        return;
+      }
+      applyShortcut(event);
+    },
+    [enableKeyboardShortcuts, applyShortcut]
+  );
+
+  const handleMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      if (!enableKeyboardShortcuts) {
+        return;
+      }
+      if (
+        !(event.target instanceof Node) ||
+        !event.currentTarget.contains(event.target)
+      ) {
+        return;
+      }
+      if (!isInteractiveTarget(event.target, event.currentTarget)) {
+        event.currentTarget.focus({ preventScroll: true });
+      }
+    },
+    [enableKeyboardShortcuts]
+  );
+
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!enableKeyboardShortcuts || !el) {
+      return;
+    }
+    activeShortcutViewers.add(el);
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (activeShortcutViewers.size !== 1) {
+        return;
+      }
+      const active = document.activeElement;
+      if (
+        active !== null &&
+        active !== document.body &&
+        active !== document.documentElement
+      ) {
+        return;
+      }
+      if (event.target instanceof Node && el.contains(event.target)) {
+        return;
+      }
+      applyShortcut(event);
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+      activeShortcutViewers.delete(el);
+    };
+  }, [enableKeyboardShortcuts, applyShortcut]);
 
   const span = controls.endTime - controls.startTime;
   const canPlay = replay.frames.length > 1 && span > 0;
@@ -153,10 +251,12 @@ export function MatchViewer<
 
   return (
     <section
+      ref={sectionRef}
       className={className ? `alica-viewer ${className}` : "alica-viewer"}
       aria-label={title ?? "Match viewer"}
       tabIndex={enableKeyboardShortcuts ? 0 : undefined}
       onKeyDown={handleKeyDown}
+      onMouseDown={handleMouseDown}
     >
       <div className="alica-viewer__header">
         <div className="alica-viewer__header-main">

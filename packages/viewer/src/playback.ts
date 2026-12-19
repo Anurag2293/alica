@@ -193,12 +193,11 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
 
   const startTime = frames.length > 0 ? frames[0]!.t : 0;
   const endTime = frames.length > 0 ? frames[frames.length - 1]!.t : 0;
+  const canPlay = frames.length > 1 && endTime > startTime;
 
   const [time, setTime] = useState<number>(startTime);
   const [pinnedFrameIndex, setPinnedFrameIndex] = useState<number | null>(null);
-  const [playing, setPlaying] = useState<boolean>(
-    Boolean(autoPlay && frames.length > 1 && endTime > startTime)
-  );
+  const [playing, setPlaying] = useState<boolean>(Boolean(autoPlay && canPlay));
   const [speed, setSpeedState] = useState<number>(
     Number.isFinite(initialSpeed) && initialSpeed > 0 ? initialSpeed : 1
   );
@@ -210,6 +209,10 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
   speedRef.current = speed;
   const loopRef = useRef(loop);
   loopRef.current = loop;
+  const boundsRef = useRef({ startTime, endTime, canPlay });
+  boundsRef.current = { startTime, endTime, canPlay };
+  const lastRafNowRef = useRef<number | null>(null);
+  const pendingAutoPlayRef = useRef<boolean>(Boolean(autoPlay && !canPlay));
 
   const prevFramesRef = useRef(frames);
   const prevKeyRef = useRef(replayKey);
@@ -248,56 +251,69 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
     if (changed) {
       timeRef.current = startTime;
       pinnedRef.current = null;
+      lastRafNowRef.current = null;
+      pendingAutoPlayRef.current = Boolean(autoPlay && !canPlay);
       setTime(startTime);
       setPinnedFrameIndex(null);
-      setPlaying(Boolean(autoPlay && frames.length > 1 && endTime > startTime));
+      setPlaying(Boolean(autoPlay && canPlay));
+      return;
     }
-  }, [frames, replayKey, hasReplayKey, startTime, endTime, autoPlay]);
+    if (pendingAutoPlayRef.current && canPlay) {
+      pendingAutoPlayRef.current = false;
+      setPlaying(true);
+    }
+  }, [frames, replayKey, hasReplayKey, startTime, canPlay, autoPlay]);
 
   useEffect(() => {
-    if (!playing || frames.length <= 1 || endTime <= startTime) {
+    if (!playing || !canPlay) {
+      lastRafNowRef.current = null;
       return;
     }
 
     let rafId = 0;
-    let lastNow: number | null = null;
 
     const tick = (now: number) => {
-      if (lastNow === null) {
-        lastNow = now;
+      const prevNow = lastRafNowRef.current;
+      lastRafNowRef.current = now;
+      if (prevNow === null) {
         rafId = requestAnimationFrame(tick);
         return;
       }
-      const deltaSeconds = (now - lastNow) / 1000;
-      lastNow = now;
+      const deltaSeconds = (now - prevNow) / 1000;
+      const { startTime: curStart, endTime: curEnd } = boundsRef.current;
+      const prevTime = timeRef.current;
       const stepped = advancePlaybackTime(
-        timeRef.current,
+        prevTime,
         deltaSeconds,
         speedRef.current,
-        startTime,
-        endTime,
+        curStart,
+        curEnd,
         loopRef.current
       );
-      timeRef.current = stepped.time;
-      pinnedRef.current = null;
-      setPinnedFrameIndex(null);
-      setTime(stepped.time);
+      if (stepped.time !== prevTime) {
+        timeRef.current = stepped.time;
+        pinnedRef.current = null;
+        setPinnedFrameIndex(null);
+        setTime(stepped.time);
+      }
       if (stepped.playing) {
         rafId = requestAnimationFrame(tick);
       } else {
+        lastRafNowRef.current = null;
         setPlaying(false);
       }
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [playing, frames.length, startTime, endTime]);
+  }, [playing, canPlay]);
 
   const seek = useCallback(
     (nextTime: number) => {
       if (!Number.isFinite(nextTime)) {
         return;
       }
+      pendingAutoPlayRef.current = false;
       const clamped = Math.max(startTime, Math.min(endTime, nextTime));
       timeRef.current = clamped;
       pinnedRef.current = null;
@@ -312,6 +328,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       if (frames.length === 0) {
         return;
       }
+      pendingAutoPlayRef.current = false;
       const clampedIdx = Math.max(
         0,
         Math.min(frames.length - 1, Math.trunc(index))
@@ -330,6 +347,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
       if (frames.length === 0) {
         return;
       }
+      pendingAutoPlayRef.current = false;
       setPlaying(false);
       const currentSample = sampleReplayAtTime(frames, timeRef.current);
       const baseIndex =
@@ -354,41 +372,45 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
   );
 
   const play = useCallback(() => {
-    if (frames.length <= 1 || endTime <= startTime) {
+    pendingAutoPlayRef.current = false;
+    if (!boundsRef.current.canPlay) {
       return;
     }
-    if (timeRef.current >= endTime) {
-      timeRef.current = startTime;
-      setTime(startTime);
+    if (timeRef.current >= boundsRef.current.endTime) {
+      timeRef.current = boundsRef.current.startTime;
+      pinnedRef.current = null;
+      setPinnedFrameIndex(null);
+      setTime(boundsRef.current.startTime);
     }
-    pinnedRef.current = null;
-    setPinnedFrameIndex(null);
     setPlaying(true);
-  }, [frames.length, startTime, endTime]);
+  }, []);
 
   const pause = useCallback(() => {
+    pendingAutoPlayRef.current = false;
     setPlaying(false);
   }, []);
 
   const togglePlay = useCallback(() => {
+    pendingAutoPlayRef.current = false;
     setPlaying((wasPlaying) => {
       if (wasPlaying) {
         return false;
       }
-      if (frames.length <= 1 || endTime <= startTime) {
+      if (!boundsRef.current.canPlay) {
         return false;
       }
-      if (timeRef.current >= endTime) {
-        timeRef.current = startTime;
-        setTime(startTime);
+      if (timeRef.current >= boundsRef.current.endTime) {
+        timeRef.current = boundsRef.current.startTime;
+        pinnedRef.current = null;
+        setPinnedFrameIndex(null);
+        setTime(boundsRef.current.startTime);
       }
-      pinnedRef.current = null;
-      setPinnedFrameIndex(null);
       return true;
     });
-  }, [frames.length, startTime, endTime]);
+  }, []);
 
   const restart = useCallback(() => {
+    pendingAutoPlayRef.current = false;
     timeRef.current = startTime;
     const idx = frames.length > 0 ? 0 : null;
     pinnedRef.current = idx;
@@ -397,6 +419,7 @@ export function usePlayback<TWorldFrame = Record<string, unknown>>(
   }, [frames.length, startTime]);
 
   const jumpToEnd = useCallback(() => {
+    pendingAutoPlayRef.current = false;
     setPlaying(false);
     timeRef.current = endTime;
     const idx = frames.length > 0 ? frames.length - 1 : null;
