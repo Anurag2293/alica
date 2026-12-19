@@ -32,6 +32,7 @@ endif()
 
 add_library(${PROJECT_NAME} SHARED
   src/Agent.cpp
+  src/ConditionExpression.cpp
   src/JsonWriter.cpp
   src/Match.cpp
   src/MatchConfig.cpp
@@ -86,6 +87,7 @@ if(BUILD_TESTING)
   target_include_directories(alica_sim_test_team PRIVATE ${Boost_INCLUDE_DIRS})
 
   add_executable(${PROJECT_NAME}-test
+    test/test_condition_expression.cpp
     test/test_match.cpp
     test/test_message_bus.cpp
     test/test_plan_files.cpp

@@ -10,6 +10,7 @@
 #include <exception>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <type_traits>
@@ -20,6 +21,8 @@
 
 namespace alica
 {
+
+using BlackboardScalar = std::variant<bool, int64_t, uint64_t, double, std::string>;
 
 namespace test
 {
@@ -182,6 +185,42 @@ public:
 
     bool hasValue(const std::string& key) const { return _vals.count(key); }
     void removeValue(const std::string& key) { _vals.erase(key); }
+
+    std::optional<BlackboardScalar> tryGetScalar(const std::string& key) const
+    {
+        auto it = _vals.find(key);
+        if (it == _vals.end()) {
+            return std::nullopt;
+        }
+        return std::visit(
+                [](const auto& val) -> std::optional<BlackboardScalar> {
+                    using T = std::decay_t<decltype(val)>;
+                    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int64_t> || std::is_same_v<T, uint64_t> || std::is_same_v<T, double> ||
+                                  std::is_same_v<T, std::string>) {
+                        return BlackboardScalar{val};
+                    } else if constexpr (std::is_same_v<T, std::any>) {
+                        if (const auto* b = std::any_cast<bool>(&val)) {
+                            return BlackboardScalar{*b};
+                        }
+                        if (const auto* i = std::any_cast<int64_t>(&val)) {
+                            return BlackboardScalar{*i};
+                        }
+                        if (const auto* u = std::any_cast<uint64_t>(&val)) {
+                            return BlackboardScalar{*u};
+                        }
+                        if (const auto* d = std::any_cast<double>(&val)) {
+                            return BlackboardScalar{*d};
+                        }
+                        if (const auto* s = std::any_cast<std::string>(&val)) {
+                            return BlackboardScalar{*s};
+                        }
+                        return std::nullopt;
+                    } else {
+                        return std::nullopt;
+                    }
+                },
+                it->second);
+    }
 
     void clear() { _vals.clear(); }
     bool empty() const { return _vals.empty(); }
@@ -416,6 +455,7 @@ public:
     bool empty() const { return _impl.empty(); }
     size_t size() const { return _impl.size(); }
     bool hasValue(const std::string& key) const { return _impl.hasValue(key); }
+    std::optional<BlackboardScalar> tryGetScalar(const std::string& key) const { return _impl.tryGetScalar(key); }
 
 protected:
     decltype((std::declval<B>()._impl))& _impl;
@@ -457,6 +497,7 @@ public:
         return _impl.get<T>(key);
     }
     bool hasValue(const std::string& key) const { return _impl.hasValue(key); }
+    std::optional<BlackboardScalar> tryGetScalar(const std::string& key) const { return _impl.tryGetScalar(key); }
 
 private:
     std::shared_lock<std::shared_mutex> _lk;
@@ -496,6 +537,7 @@ public:
     bool empty() const { return _impl.empty(); }
     size_t size() const { return _impl.size(); }
     bool hasValue(const std::string& key) const { return _impl.hasValue(key); }
+    std::optional<BlackboardScalar> tryGetScalar(const std::string& key) const { return _impl.tryGetScalar(key); }
 
 private:
     std::unique_lock<std::shared_mutex> _lk;

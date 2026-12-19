@@ -31,11 +31,15 @@ public:
     std::string getLibraryName() const;
     void setLibraryName(const std::string& libraryname);
 
+    const std::string& getConditionString() const;
+    void setConditionString(const std::string& conditionString);
+
 private:
     friend class ::alica::test::TestContext;
     std::unique_ptr<Blackboard> _blackboard;
     TransitionConditionCallback _evalCallback;
 
     std::string _libraryName;
+    std::string _conditionString;
 };
 } // namespace alica

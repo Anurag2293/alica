@@ -178,8 +178,32 @@ roleset:           {name, defaultPriority [0.5], defaultRoleSet [true],
 
 ### Condition objects
 
-`pre`, `runtime` and `post` take `{name, conditionString, enabled [true], quantifiers, variables}`. Every transition gets one as its `preCondition`. A quantifier is `{scope, sorts, quantifierType [all], name}`; in a plan, its `scope` may be
-written as `plan`, `state:<name>` or `ep:<task>`.
+`pre`, `runtime` and `post` take `{name, conditionString, enabled [true], quantifiers, variables}`, or `{expr, ...}` (or a bare string shorthand, e.g. `pre: "global.ball_x > 0"`) to compile an expression condition (`libraryName: "alica_expr"`). Every transition gets a condition object as its `preCondition`. A quantifier is `{scope, sorts, quantifierType [all], name}`; in a plan, its `scope` may be written as `plan`, `state:<name>` or `ep:<task>`.
+
+### Expression conditions (`alica_expr`)
+
+Condition repository entries, plan `pre`/`runtime` conditions, and inline transitions can be written as expressions over blackboard keys instead of C++ callbacks:
+
+```yaml
+condition_repository:
+  conditions:
+    BallPastThresh:
+      blackboard: { thresh: double }
+      expr: "global.ball_x > thresh"
+
+plans:
+  Attack:
+    pre: "global.ball_x > 0"
+    runtime: "global.ball_x > -1"
+    entryPoints: [{ task: Attack, state: Shoot }]
+    states: { Shoot: [Kick], success: null }
+    transitions:
+      - Shoot -> success: { expr: "any_child_success() || state_time() >= 2.0" }
+```
+
+- `global.<key>` reads the agent's global blackboard; `<key>` or `local.<key>` reads the condition's input blackboard (on transitions) or the plan's blackboard (on `runtime`). Plan `pre` conditions run before the plan's blackboard exists and may only read `global.<key>`.
+- Operators: `||`, `&&`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, unary `-`/`+`.
+- Built-ins: `abs(x)`, `sqrt(x)`, `min(a, b)`, `max(a, b)`, `hypot(x, y)`, `clamp(x, lo, hi)`, `any_child_success()`, `all_child_success()`, `any_child_failure()`, `all_child_failure()`, `child_success(name)`, `child_failure(name)`, `state_time()`, `plan_time()`, `has(key)`, `has_global(key)`.
 
 ### Ids
 
@@ -203,6 +227,7 @@ which `decompile` uses to keep the ids of existing plans that code depends on.
 | `master-terminal`                                     | error    | A master plan has a success or failure state; reaching it ends the agent's plan execution.                                                                                                          |
 | `key-missing`, `key-type`, `key-mapping`              | error    | A key mapping names a key that is not in the blackboard, maps between different types (`std::any` accepts any type), maps a constant that does not parse or into `std::any`, or maps one key twice. |
 | `blackboard`, `duplicate-name`, `plantype`, `roleset` | error    | Unsupported blackboard type or access, a duplicated key or name, or a broken plan type or role.                                                                                                     |
+| `expr-syntax`, `expr-key`, `expr-type`                | error    | An `alica_expr` condition has a syntax error, references a key missing from its local blackboard (or a plan-local key in a `preCondition`), or does not evaluate to `bool`.                         |
 | `unreachable`                                         | warning  | A state cannot be reached from any entry point.                                                                                                                                                     |
 | `no-terminal`                                         | warning  | A non-master plan has no reachable success or failure state, so it can only end through its runtime condition.                                                                                      |
 | `synchronisation`, `name-mismatch`                    | warning  | A synchronisation with fewer than two transitions; an element name that differs from its file name.                                                                                                 |

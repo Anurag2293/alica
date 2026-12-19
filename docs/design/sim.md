@@ -140,6 +140,7 @@ public:
     virtual std::string rulesVersion() const = 0;
     virtual void configure(const YAML::Node& params, uint64_t seed) = 0;
     virtual std::any addAgent(const AgentSpec&) = 0;    // the agent's I/O handle
+    virtual void attachBlackboard(int64_t agentId, alica::Blackboard& globalBb) {}  // optional perception keys
     virtual void sense(AlicaTime now) = 0;               // write every agent's perception
     virtual void step(AlicaTime now, AlicaTime dt) = 0;  // apply commands, advance the world
     virtual bool finished() const = 0;
@@ -215,11 +216,12 @@ public:
 ```
 
 The runner's default `TeamFactory`, `DynamicTeamFactory`, uses `alica_dynamic_loading`, which
-loads behaviour, condition and utility libraries by the `libraryName` in the plans. Its
-creators read their search path from `LD_LIBRARY_PATH` when they are constructed, so the
-factory sets it to the team's `libraries` followed by the inherited value while it builds them,
-then restores it. `libraries()` collects the `libraryName` of every plan and behaviour in the
-master plan's tree, and of the conditions the tree references, and resolves each the same way.
+loads behaviour, condition and utility libraries by the `libraryName` in the plans. Conditions with
+`libraryName: "alica_expr"` are compiled from `conditionString` by `ConditionExpression` without
+loading a shared library, and plans with an empty `libraryName` default to `BasicPlan` and
+`BasicUtilityFunction`. Its creators lazily capture the search path from the team's `libraries`
+followed by the inherited `LD_LIBRARY_PATH`. `libraries()` collects the non-empty runtime
+`libraryName`s of the master plan's tree (skipping `alica_expr`), and resolves each the same way.
 Other compiled plans in the folders are ignored.
 
 ### Match

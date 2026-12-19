@@ -9,6 +9,11 @@
 #include <cstdint>
 #include <string>
 
+namespace alica
+{
+class Blackboard;
+}
+
 namespace alica::sim
 {
 
@@ -30,6 +35,7 @@ public:
     virtual std::string rulesVersion() const = 0;
     virtual void configure(const YAML::Node& params, uint64_t seed) = 0;
     virtual std::any addAgent(const AgentSpec& spec) = 0;
+    virtual void attachBlackboard(int64_t /*agentId*/, alica::Blackboard& /*globalBlackboard*/) {}
     virtual void sense(AlicaTime now) = 0;
     virtual void step(AlicaTime now, AlicaTime dt) = 0;
     virtual bool finished() const = 0;

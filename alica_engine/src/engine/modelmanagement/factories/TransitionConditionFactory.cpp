@@ -23,6 +23,8 @@ TransitionCondition* TransitionConditionFactory::create(const YAML::Node& condit
 
     if (Factory::isValid(conditionNode[alica::Strings::libraryName]))
         transitionCondition->setLibraryName(Factory::getValue<std::string>(conditionNode, alica::Strings::libraryName));
+    if (Factory::isValid(conditionNode[alica::Strings::conditionString]))
+        transitionCondition->setConditionString(Factory::getValue<std::string>(conditionNode, alica::Strings::conditionString));
 
     return transitionCondition;
 }

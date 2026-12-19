@@ -8,6 +8,7 @@ from .source import (
     COND_DEFAULTS,
     DEFAULT_ACCESS,
     EP_DEFAULTS,
+    EXPR_LIBRARY,
     LAYOUT_SUFFIX,
     MODULE_SUFFIX,
     PLAN_DEFAULTS,
@@ -124,6 +125,11 @@ class Decompiler:
             return None
         out = {}
         self.defaults(out, cond, COND_DEFAULTS)
+        if cond.get("libraryName") == EXPR_LIBRARY and isinstance(cond.get("conditionString"), str) and cond["conditionString"]:
+            out.pop("conditionString", None)
+            out["expr"] = cond["conditionString"]
+        elif "libraryName" in cond:
+            out["library"] = cond["libraryName"]
         if out.get("quantifiers"):
             quantifiers = []
             for quant in out["quantifiers"]:
@@ -172,7 +178,7 @@ class Decompiler:
         if doc.kind in ("plan", "behaviour"):
             return data.get("libraryName", "")
         if doc.kind == "conditionrepository":
-            libs = Counter(c.get("libraryName", "") for c in data["conditions"])
+            libs = Counter(c.get("libraryName", "") for c in data["conditions"] if c.get("libraryName", "") != EXPR_LIBRARY)
             return libs.most_common(1)[0][0] if libs else ""
         return ""
 
@@ -293,8 +299,14 @@ class Decompiler:
         for cond in doc.data["conditions"]:
             opts = {}
             self.put_id(opts, cond)
-            if cond.get("libraryName", "") != library:
-                opts["library"] = cond.get("libraryName", "")
+            cstr = cond.get("conditionString")
+            if cond.get("libraryName") == EXPR_LIBRARY and isinstance(cstr, str) and cstr:
+                opts["expr"] = cstr
+            else:
+                if cond.get("libraryName", "") != library:
+                    opts["library"] = cond.get("libraryName", "")
+                if cstr:
+                    opts["conditionString"] = cstr
             if cond.get("comment"):
                 opts["comment"] = cond["comment"]
             if cond.get("blackboard"):
