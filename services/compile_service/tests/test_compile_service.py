@@ -107,6 +107,202 @@ def test_disallowed_library_marks_plan_unplayable():
     assert any(f["code"] == "disallowed-library" for f in res["findings"])
 
 
+def test_disallowed_library_in_behaviour_and_terminal_state_conditions():
+    beh_cond_yaml = """\
+task_repository:
+  tasks: [Play]
+
+behaviours:
+  Chase:
+    library: football_behaviours
+    frequency: 30
+    implementation: GoToBall
+    pre:
+      library: evil_lib
+
+plans:
+  Match:
+    master: true
+    entryPoints:
+      - { task: Play, state: Active }
+    states:
+      Active: [Chase]
+
+roleset:
+  roles:
+    Striker:
+      priorities: { Play: 0.9 }
+"""
+    res_beh = compile_plan_files({"team.alica.yaml": beh_cond_yaml}, allowed_libraries=["football_behaviours"])
+    assert res_beh["playable"] is False
+    assert any(f["code"] == "disallowed-library" and "evil_lib" in f["message"] for f in res_beh["findings"])
+
+    terminal_post_yaml = """\
+task_repository:
+  tasks: [Play, Attack]
+
+behaviours:
+  Chase:
+    library: football_behaviours
+    frequency: 30
+    implementation: GoToBall
+
+plans:
+  Match:
+    master: true
+    entryPoints:
+      - { task: Play, state: Active }
+    states:
+      Active: [Sub]
+  Sub:
+    entryPoints:
+      - { task: Attack, state: Run }
+    states:
+      Run: [Chase]
+      Done:
+        terminal: success
+        post:
+          library: evil_lib
+    transitions:
+      - Run -> Done: { expr: "any_child_success()" }
+
+roleset:
+  roles:
+    Striker:
+      priorities: { Play: 0.9, Attack: 0.9 }
+"""
+    res_term = compile_plan_files({"team.alica.yaml": terminal_post_yaml}, allowed_libraries=["football_behaviours"])
+    assert res_term["playable"] is False
+    assert any(f["code"] == "disallowed-library" and "evil_lib" in f["message"] for f in res_term["findings"])
+
+
+def test_unconditional_hosted_safety_checks_without_allowlist():
+    # Path-traversal library name rejected even when allowed_libraries=None.
+    traversal_yaml = VALID_TEAM_YAML.replace("football_behaviours", "../../../../tmp/evil")
+    res_trav = compile_plan_files({"team.alica.yaml": traversal_yaml}, allowed_libraries=None)
+    assert res_trav["playable"] is False
+    assert any(f["code"] == "invalid-library-name" for f in res_trav["findings"])
+
+    # Placeholders rejected unconditionally even when allowed_libraries=None.
+    placeholder_yaml = """\
+task_repository:
+  tasks: [Play]
+
+placeholders:
+  Slot: {}
+
+plans:
+  Match:
+    master: true
+    entryPoints:
+      - { task: Play, state: Active }
+    states:
+      Active: [Slot]
+
+roleset:
+  roles:
+    Striker:
+      priorities: { Play: 0.9 }
+"""
+    res_plh = compile_plan_files({"team.alica.yaml": placeholder_yaml}, allowed_libraries=None)
+    assert res_plh["playable"] is False
+    assert any(f["code"] == "disallowed-placeholder" for f in res_plh["findings"])
+
+    # Master plan / roleset names incompatible with worker identifier regex rejected.
+    bad_master_yaml = VALID_TEAM_YAML.replace("  Match:\n", "  Match.v2:\n")
+    res_name = compile_plan_files({"team.alica.yaml": bad_master_yaml}, allowed_libraries=["football_behaviours"])
+    assert res_name["playable"] is False
+    assert any(f["code"] == "invalid-master-plan-name" for f in res_name["findings"])
+
+    # Case-colliding compiled paths (Chase.beh vs chase.beh) rejected.
+    collision_yaml = """\
+task_repository:
+  tasks: [Play]
+
+behaviours:
+  Chase:
+    library: football_behaviours
+    frequency: 30
+    implementation: GoToBall
+  chase:
+    library: football_behaviours
+    frequency: 30
+    implementation: GoToBall
+
+plans:
+  Match:
+    master: true
+    entryPoints:
+      - { task: Play, state: Active }
+    states:
+      Active: [Chase]
+      Alt: [chase]
+    transitions:
+      - Active -> Alt: { expr: "global.ball_x > 0" }
+
+roleset:
+  roles:
+    Striker:
+      priorities: { Play: 0.9 }
+"""
+    res_col = compile_plan_files({"team.alica.yaml": collision_yaml}, allowed_libraries=["football_behaviours"])
+    assert res_col["playable"] is False
+    assert any(f["code"] == "compiled-path-collision" for f in res_col["findings"])
+
+    # >256 compiled files rejected so worker cap is never exceeded.
+    beh_lines = "\n".join(
+        f"  Beh{i}:\n    library: football_behaviours\n    frequency: 30\n    implementation: GoToBall"
+        for i in range(260)
+    )
+    many_yaml = (
+        "task_repository:\n  tasks: [Play]\n\nbehaviours:\n"
+        + beh_lines
+        + "\n\nplans:\n  Match:\n    master: true\n    entryPoints:\n      - { task: Play, state: Active }\n"
+        + "    states:\n      Active: [Beh0]\n\nroleset:\n  roles:\n    Striker:\n      priorities: { Play: 0.9 }\n"
+    )
+    res_many = compile_plan_files({"team.alica.yaml": many_yaml}, allowed_libraries=["football_behaviours"])
+    assert res_many["playable"] is False
+    assert any(f["code"] == "too-many-compiled-files" for f in res_many["findings"])
+
+
+def test_http_server_fails_closed_by_default():
+    # Default ServerConfig has no auth_token and empty default_allowed_libraries.
+    server = create_server(ServerConfig(host="127.0.0.1", port=0))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, data = _post_json(f"http://127.0.0.1:{port}/v1/compile", {"files": {"team.alica.yaml": VALID_TEAM_YAML}})
+        assert status == 401
+        assert data["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    # Even with auth enabled, default empty allowlist rejects native libs and request cannot widen it.
+    server2 = create_server(ServerConfig(host="127.0.0.1", port=0, auth_token="secret"))
+    port2 = server2.server_address[1]
+    thread2 = threading.Thread(target=server2.serve_forever, daemon=True)
+    thread2.start()
+    try:
+        status, data = _post_json(
+            f"http://127.0.0.1:{port2}/v1/compile",
+            {
+                "files": {"team.alica.yaml": VALID_TEAM_YAML},
+                "allowedLibraries": ["football_behaviours"],
+            },
+            headers={"Authorization": "Bearer secret"},
+        )
+        assert status == 200
+        assert data["playable"] is False
+        assert any(f["code"] == "disallowed-library" for f in data["findings"])
+    finally:
+        server2.shutdown()
+        server2.server_close()
+        thread2.join(timeout=5)
+
+
 def test_strict_mode_treats_warnings_as_unplayable():
     non_strict = compile_plan_files({"team.alica.yaml": WARNING_ONLY_YAML}, strict=False)
     assert non_strict["playable"] is True

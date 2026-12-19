@@ -15,7 +15,12 @@ from urllib.parse import urlsplit
 import alicaplan
 
 from . import __version__
-from .compiler_api import DEFAULT_MAX_TOTAL_SOURCE_BYTES, InputValidationError, compile_plan_files
+from .compiler_api import (
+    DEFAULT_MAX_TOTAL_SOURCE_BYTES,
+    VALID_IDENT_RE,
+    InputValidationError,
+    compile_plan_files,
+)
 
 
 @dataclass(frozen=True)
@@ -23,8 +28,12 @@ class ServerConfig:
     host: str = "0.0.0.0"
     port: int = 8080
     auth_token: str | None = None
+    allow_unauthenticated: bool = False
     max_body_bytes: int = DEFAULT_MAX_TOTAL_SOURCE_BYTES + 256 * 1024
-    default_allowed_libraries: tuple[str, ...] | None = None
+    max_total_source_bytes: int = DEFAULT_MAX_TOTAL_SOURCE_BYTES
+    default_allowed_libraries: tuple[str, ...] | None = ()
+    allow_any_library: bool = False
+    request_timeout_seconds: float = 30.0
 
 
 class PayloadTooLargeError(Exception):
@@ -43,6 +52,10 @@ class CompileHTTPServer(ThreadingHTTPServer):
 class CompileRequestHandler(BaseHTTPRequestHandler):
     server: CompileHTTPServer  # type: ignore[assignment]
 
+    def setup(self) -> None:
+        self.timeout = self.server.config.request_timeout_seconds
+        super().setup()
+
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         # Keep stdout clean for structured logs; emit concise lines to stderr.
         sys.stderr.write(f"[compile-service] {self.address_string()} - {format % args}\n")
@@ -59,7 +72,7 @@ class CompileRequestHandler(BaseHTTPRequestHandler):
     def _is_authorized(self) -> bool:
         expected = self.server.config.auth_token
         if not expected:
-            return True
+            return self.server.config.allow_unauthenticated
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
             return False
@@ -152,6 +165,9 @@ class CompileRequestHandler(BaseHTTPRequestHandler):
         except PayloadTooLargeError as err:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(err)})
             return
+        except TimeoutError:
+            self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"ok": False, "error": "request timed out"})
+            return
         except ValueError as err:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(err)})
             return
@@ -172,31 +188,40 @@ class CompileRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "strict must be a boolean"})
             return
 
+        server_allowed: tuple[str, ...] | None
+        if self.server.config.allow_any_library and self.server.config.default_allowed_libraries is None:
+            server_allowed = None
+        else:
+            server_allowed = self.server.config.default_allowed_libraries or ()
+
         requested_libs = body.get("allowedLibraries")
         allowed_libs: list[str] | tuple[str, ...] | None
         if requested_libs is not None:
             if not isinstance(requested_libs, list) or not all(
-                isinstance(lib, str) and lib and "/" not in lib and "\\" not in lib for lib in requested_libs
+                isinstance(lib, str) and VALID_IDENT_RE.match(lib) for lib in requested_libs
             ):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": "allowedLibraries must be a list of valid library names"},
+                    {"ok": False, "error": "allowedLibraries must be a list of valid library identifiers"},
                 )
                 return
-            if self.server.config.default_allowed_libraries is not None:
+            if server_allowed is not None:
                 # Never allow a request to widen server-enforced library allowlists.
-                allowed_libs = [lib for lib in requested_libs if lib in self.server.config.default_allowed_libraries]
+                allowed_libs = [lib for lib in requested_libs if lib in server_allowed]
             else:
                 allowed_libs = requested_libs
         else:
-            allowed_libs = self.server.config.default_allowed_libraries
+            allowed_libs = server_allowed
 
         try:
             result = compile_plan_files(
                 files,
                 strict=strict,
                 allowed_libraries=allowed_libs,
-                max_total_bytes=self.server.config.max_body_bytes,
+                max_total_bytes=min(
+                    self.server.config.max_total_source_bytes,
+                    self.server.config.max_body_bytes,
+                ),
             )
         except InputValidationError as err:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(err)})
@@ -215,6 +240,10 @@ class CompileRequestHandler(BaseHTTPRequestHandler):
 
 
 def create_server(config: ServerConfig) -> CompileHTTPServer:
+    if config.default_allowed_libraries is not None:
+        for lib in config.default_allowed_libraries:
+            if not isinstance(lib, str) or not VALID_IDENT_RE.match(lib):
+                raise ValueError(f"invalid server allowed library name: {lib!r}")
     return CompileHTTPServer((config.host, config.port), config)
 
 
@@ -222,7 +251,14 @@ def parse_env_allowed_libraries(raw: str | None) -> tuple[str, ...] | None:
     if raw is None:
         return None
     cleaned = [part.strip() for part in raw.split(",") if part.strip()]
+    for lib in cleaned:
+        if not VALID_IDENT_RE.match(lib):
+            raise ValueError(f"invalid library identifier in ALICA_ALLOWED_LIBRARIES: {lib!r}")
     return tuple(cleaned)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -231,6 +267,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
     parser.add_argument("--token", default=os.environ.get("ALICA_COMPILE_TOKEN"))
     parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        default=_env_flag("ALICA_ALLOW_UNAUTHENTICATED"),
+        help="Explicitly allow unauthenticated requests when no token is configured (dev only)",
+    )
+    parser.add_argument(
         "--max-body-bytes",
         type=int,
         default=int(os.environ.get("ALICA_COMPILE_MAX_BYTES", str(DEFAULT_MAX_TOTAL_SOURCE_BYTES + 256 * 1024))),
@@ -238,16 +280,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--allowed-libraries",
         default=os.environ.get("ALICA_ALLOWED_LIBRARIES"),
-        help="Optional comma-separated server-wide allowlist of runtime library names",
+        help="Comma-separated server-wide allowlist of runtime library names",
+    )
+    parser.add_argument(
+        "--allow-any-library",
+        action="store_true",
+        default=_env_flag("ALICA_ALLOW_ANY_LIBRARY"),
+        help="Explicitly allow any valid identifier library name when --allowed-libraries is unset (dev only)",
     )
     args = parser.parse_args(argv)
+
+    token = args.token or None
+    if not token and not args.allow_unauthenticated:
+        sys.stderr.write(
+            "[compile-service] ALICA_COMPILE_TOKEN is required (or pass --allow-unauthenticated for local dev)\n"
+        )
+        return 2
+
+    parsed_allowed = parse_env_allowed_libraries(args.allowed_libraries)
+    if parsed_allowed is None and not args.allow_any_library:
+        parsed_allowed = ()
 
     config = ServerConfig(
         host=args.host,
         port=args.port,
-        auth_token=args.token or None,
+        auth_token=token,
+        allow_unauthenticated=args.allow_unauthenticated,
         max_body_bytes=args.max_body_bytes,
-        default_allowed_libraries=parse_env_allowed_libraries(args.allowed_libraries),
+        default_allowed_libraries=parsed_allowed,
+        allow_any_library=args.allow_any_library,
     )
     server = create_server(config)
     sys.stderr.write(f"[compile-service] listening on http://{config.host}:{config.port}\n")

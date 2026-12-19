@@ -124,10 +124,78 @@ def test_validate_match_job_accepts_large_uint64_seed_and_rejects_bad_paths():
     with pytest.raises(MatchJobValidationError):
         validate_match_job(bad_ext)
 
+    # Placeholders (.plh) are not supported in hosted matches.
+    plh_file = _sample_job({"Slot.plh": "{}"})
+    with pytest.raises(MatchJobValidationError):
+        validate_match_job(plh_file)
+
+    # Non-JSON plan files are rejected.
+    bad_json = _sample_job({"Master.pml": "not json"})
+    with pytest.raises(MatchJobValidationError):
+        validate_match_job(bad_json)
+
+    # Path-traversal libraryName inside compiled JSON is rejected before writing to disk.
+    traversal_lib = _sample_job({"Chase.beh": json.dumps({"name": "Chase", "libraryName": "../../../../tmp/evil"})})
+    with pytest.raises(MatchJobValidationError, match="invalid libraryName"):
+        validate_match_job(traversal_lib)
+
+    nested_traversal_lib = _sample_job(
+        {
+            "Master.pml": json.dumps(
+                {
+                    "name": "Master",
+                    "states": [{"name": "Done", "postCondition": {"libraryName": "../escape"}}],
+                }
+            )
+        }
+    )
+    with pytest.raises(MatchJobValidationError, match="invalid libraryName"):
+        validate_match_job(nested_traversal_lib)
+
+    # Worker-side allowed_libraries enforces allowlist defense-in-depth.
+    disallowed_lib = _sample_job({"Chase.beh": json.dumps({"name": "Chase", "libraryName": "other_lib"})})
+    with pytest.raises(MatchJobValidationError, match="disallowed libraryName"):
+        validate_match_job(disallowed_lib, allowed_libraries=["football_behaviours"])
+
     bad_seed = _sample_job()
     bad_seed["seed"] = str(1 << 64)
     with pytest.raises(MatchJobValidationError):
         validate_match_job(bad_seed)
+
+
+def test_compile_service_playable_output_passes_worker_validation():
+    from alica_compile_service.compiler_api import compile_plan_files
+
+    yaml_src = """\
+task_repository:
+  tasks: [Play]
+
+behaviours:
+  Chase:
+    library: football_behaviours
+    frequency: 30
+    implementation: GoToBall
+
+plans:
+  Match:
+    master: true
+    entryPoints:
+      - { task: Play, state: Active }
+    states:
+      Active: [Chase]
+
+roleset:
+  roles:
+    Striker:
+      priorities: { Play: 0.9 }
+"""
+    compiled = compile_plan_files({"team.alica.yaml": yaml_src}, allowed_libraries=["football_behaviours"])
+    assert compiled["playable"] is True
+    job = _sample_job(compiled["files"])
+    job["teams"][0]["masterPlan"] = compiled["masterPlans"][0]
+    job["teams"][0]["roleSet"] = compiled["roleSets"][0]
+    validated = validate_match_job(job, allowed_libraries=["football_behaviours"])
+    assert validated["teams"][0]["masterPlan"] == "Match"
 
 
 def test_inspect_replay_file_parses_result_and_sha(tmp_path: Path):
@@ -193,6 +261,88 @@ def test_worker_reports_timeout_as_failed(tmp_path: Path):
         assert mock.completion_payload is not None
         assert mock.completion_payload["status"] == "failed"
         assert "timeout" in mock.completion_payload["error"]
+
+
+def test_worker_retries_transient_503_on_upload_and_complete(tmp_path: Path):
+    fake_sim = tmp_path / "fake_sim.sh"
+    fake_sim.write_text(
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--out\" ]; then OUT=\"$2\"; shift 2; else shift; fi\n"
+        "done\n"
+        "printf '{\"format\":\"alica-sim-replay\",\"version\":1}\\n{\"result\":{\"winner\":\"Blue\"},\"ticks\":10}\\n' > \"$OUT\"\n",
+        encoding="utf-8",
+    )
+    fake_sim.chmod(0o755)
+
+    attempts = {"upload_url": 0, "upload": 0, "complete": 0}
+    job = _sample_job()
+    uploaded: list[bytes] = []
+    completed: list[dict[str, Any]] = []
+
+    class FlakyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path == "/api/worker/claim":
+                self._send(200, job)
+            elif self.path == "/api/worker/upload-url":
+                attempts["upload_url"] += 1
+                if attempts["upload_url"] == 1:
+                    self._send(503, {"error": "temporarily unavailable"})
+                    return
+                self._send(200, {"uploadUrl": f"http://127.0.0.1:{server.server_address[1]}/upload"})
+            elif self.path == "/upload":
+                attempts["upload"] += 1
+                if attempts["upload"] == 1:
+                    self._send(502, {"error": "bad gateway"})
+                    return
+                uploaded.append(body)
+                self._send(200, {"storageId": "storage_retry_ok"})
+            elif self.path == "/api/worker/complete":
+                attempts["complete"] += 1
+                if attempts["complete"] == 1:
+                    self._send(504, {"error": "gateway timeout"})
+                    return
+                completed.append(json.loads(body.decode("utf-8")))
+                self._send(200, {"ok": True})
+            else:
+                self._send(404, {"error": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FlakyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        from alica_match_worker.worker import ConvexWorkerClient
+
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        cfg = WorkerConfig(
+            match_id="match_123",
+            convex_site_url=base_url,
+            worker_token="worker-secret",
+            sim_bin=str(fake_sim),
+        )
+        client = ConvexWorkerClient(base_url, "worker-secret", max_retries=3, retry_backoff_seconds=0.01)
+        res = run_match_job(cfg, client=client)
+        assert res["status"] == "completed"
+        assert res["replayStorageId"] == "storage_retry_ok"
+        assert attempts == {"upload_url": 2, "upload": 2, "complete": 2}
+        assert len(uploaded) == 1
+        assert len(completed) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_end_to_end_with_real_alica_sim_run_and_compile_service():

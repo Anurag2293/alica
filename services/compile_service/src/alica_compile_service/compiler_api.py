@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from alicaplan.check import Finding, check_docs
 from alicaplan.compiler import CompileError, compile_dir
@@ -15,7 +16,10 @@ from alicaplan.source import EXPR_LIBRARY
 
 ALLOWED_SOURCE_SUFFIXES = (".alica.yaml", ".layout.yaml")
 MAX_SOURCE_FILES = 64
+MAX_COMPILED_PLAN_FILES = 256
 DEFAULT_MAX_TOTAL_SOURCE_BYTES = 2 * 1024 * 1024  # 2 MiB
+VALID_IDENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+HOSTED_PLAN_EXTS = frozenset({".pml", ".beh", ".pty", ".tsk", ".cnd", ".rst"})
 
 
 class InputValidationError(ValueError):
@@ -56,6 +60,13 @@ def validate_source_relpath(relpath: str) -> str:
     return normalized
 
 
+def validate_identifier(value: object, label: str) -> str:
+    """Validate a strict ASCII identifier used for library, master plan, and roleSet names."""
+    if not isinstance(value, str) or not VALID_IDENT_RE.match(value):
+        raise InputValidationError(f"invalid {label}: {value!r}")
+    return value
+
+
 def hash_plan_files(files: Mapping[str, str]) -> str:
     """Compute the exact SHA-256 digest matching alica_sim's Match::planHash()."""
     plan_items = sorted(
@@ -70,60 +81,166 @@ def hash_plan_files(files: Mapping[str, str]) -> str:
     return sha.hexdigest()
 
 
-def _check_allowed_libraries(docs: Iterable[Doc], allowed_libraries: set[str]) -> list[Finding]:
-    """Ensure compiled docs only reference allowed runtime libraries or alica_expr."""
-    permitted = set(allowed_libraries) | {"", EXPR_LIBRARY}
+def _iter_library_references(node: object, path: str) -> Iterator[tuple[str, object]]:
+    """Recursively yield (location, value) for every libraryName field in a compiled JSON object."""
+    if isinstance(node, dict):
+        if "libraryName" in node:
+            yield path, node["libraryName"]
+        for key, value in node.items():
+            if key == "libraryName":
+                continue
+            child_path = f"{path}.{key}" if path else str(key)
+            yield from _iter_library_references(value, child_path)
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            yield from _iter_library_references(item, f"{path}[{idx}]")
+
+
+def _validate_compiled_relpath(relpath: str) -> str | None:
+    """Return an error reason if a compiled output path violates the match worker's contract."""
+    if not relpath:
+        return "compiled output path is empty"
+    if "\x00" in relpath or "\\" in relpath or relpath.startswith("/"):
+        return f"invalid compiled output path: {relpath!r}"
+    if any(ord(ch) < 32 for ch in relpath):
+        return f"control characters in compiled output path: {relpath!r}"
+    parts = relpath.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            return f"invalid path segment in compiled output path: {relpath!r}"
+    _, ext = os.path.splitext(relpath)
+    if ext not in HOSTED_PLAN_EXTS:
+        return f"unsupported compiled output extension: {relpath!r}"
+    return None
+
+
+def _check_hosted_constraints(
+    docs: list[Doc],
+    allowed_libraries: set[str] | None,
+) -> list[Finding]:
+    """Enforce hosted-match invariants unconditionally so playable implies worker-acceptable."""
+    permitted = (set(allowed_libraries) | {"", EXPR_LIBRARY}) if allowed_libraries is not None else None
     findings: list[Finding] = []
 
-    def check_lib(lib: object, doc: Doc, where: str) -> None:
-        if isinstance(lib, str) and lib not in permitted:
-            findings.append(
-                Finding(
-                    severity="error",
-                    code="disallowed-library",
-                    file=doc.relpath,
-                    where=where,
-                    message=f"library '{lib}' is not allowed on this server",
-                )
+    if len(docs) > MAX_COMPILED_PLAN_FILES:
+        findings.append(
+            Finding(
+                severity="error",
+                code="too-many-compiled-files",
+                file="",
+                where="",
+                message=(
+                    f"compiled plan tree produces {len(docs)} files, "
+                    f"exceeding the hosted match limit of {MAX_COMPILED_PLAN_FILES}"
+                ),
             )
+        )
 
+    seen_lower: dict[str, str] = {}
     for doc in docs:
         data = doc.data if isinstance(doc.data, dict) else {}
-        if doc.kind == "behaviour":
-            check_lib(data.get("libraryName", ""), doc, f"behaviour '{data.get('name', '')}'")
-        elif doc.kind == "plan":
-            plan_label = f"plan '{data.get('name', '')}'"
-            check_lib(data.get("libraryName", ""), doc, plan_label)
-            for cond_key in ("preCondition", "runtimeCondition", "postCondition"):
-                cond = data.get(cond_key)
-                if isinstance(cond, dict):
-                    check_lib(cond.get("libraryName", ""), doc, f"{plan_label} {cond_key}")
-            transitions = data.get("transitions")
-            if isinstance(transitions, list):
-                for tr in transitions:
-                    if isinstance(tr, dict):
-                        pre = tr.get("preCondition")
-                        if isinstance(pre, dict):
-                            check_lib(pre.get("libraryName", ""), doc, f"{plan_label} transition preCondition")
-        elif doc.kind == "conditionrepository":
-            conditions = data.get("conditions")
-            if isinstance(conditions, list):
-                for cond in conditions:
-                    if isinstance(cond, dict):
-                        cname = cond.get("name", "")
-                        check_lib(cond.get("libraryName", ""), doc, f"condition '{cname}'")
-        elif doc.kind == "plantype":
-            check_lib(data.get("libraryName", ""), doc, f"plantype '{data.get('name', '')}'")
-        elif doc.kind == "placeholder":
+        relpath = doc.relpath.replace(os.sep, "/")
+
+        if doc.kind == "placeholder":
             findings.append(
                 Finding(
                     severity="error",
                     code="disallowed-placeholder",
-                    file=doc.relpath,
+                    file=relpath,
                     where=f"placeholder '{data.get('name', '')}'",
                     message="placeholders are not supported in hosted matches",
                 )
             )
+            continue
+
+        path_err = _validate_compiled_relpath(relpath)
+        if path_err is not None:
+            findings.append(
+                Finding(
+                    severity="error",
+                    code="invalid-compiled-path",
+                    file=relpath,
+                    where=f"{doc.kind} '{data.get('name', '')}'",
+                    message=path_err,
+                )
+            )
+        else:
+            lowered = relpath.lower()
+            prev = seen_lower.get(lowered)
+            if prev is not None and prev != relpath:
+                findings.append(
+                    Finding(
+                        severity="error",
+                        code="compiled-path-collision",
+                        file=relpath,
+                        where=f"{doc.kind} '{data.get('name', '')}'",
+                        message=f"compiled file '{relpath}' collides case-insensitively with '{prev}'",
+                    )
+                )
+            else:
+                seen_lower[lowered] = relpath
+
+        if doc.kind == "plan" and data.get("masterPlan") is True:
+            plan_name = data.get("name", "")
+            if not isinstance(plan_name, str) or not VALID_IDENT_RE.match(plan_name):
+                findings.append(
+                    Finding(
+                        severity="error",
+                        code="invalid-master-plan-name",
+                        file=relpath,
+                        where=f"plan '{plan_name}'",
+                        message=(
+                            f"master plan name {plan_name!r} must match "
+                            f"{VALID_IDENT_RE.pattern!r} for hosted matches"
+                        ),
+                    )
+                )
+        elif doc.kind == "roleset":
+            rs_name = data.get("name", "")
+            if not isinstance(rs_name, str) or not VALID_IDENT_RE.match(rs_name):
+                findings.append(
+                    Finding(
+                        severity="error",
+                        code="invalid-roleset-name",
+                        file=relpath,
+                        where=f"roleset '{rs_name}'",
+                        message=(
+                            f"roleset name {rs_name!r} must match "
+                            f"{VALID_IDENT_RE.pattern!r} for hosted matches"
+                        ),
+                    )
+                )
+
+        # Recursively check every libraryName in the compiled JSON (behaviour, plan,
+        # behaviour/plan/state/transition conditions, condition repositories, plantypes).
+        root_label = f"{doc.kind} '{data.get('name', '')}'"
+        for loc, lib in _iter_library_references(data, root_label):
+            if lib is None or lib == "":
+                continue
+            if not isinstance(lib, str) or not VALID_IDENT_RE.match(lib):
+                findings.append(
+                    Finding(
+                        severity="error",
+                        code="invalid-library-name",
+                        file=relpath,
+                        where=loc,
+                        message=(
+                            f"library name {lib!r} must match "
+                            f"{VALID_IDENT_RE.pattern!r} for hosted matches"
+                        ),
+                    )
+                )
+            elif permitted is not None and lib not in permitted:
+                findings.append(
+                    Finding(
+                        severity="error",
+                        code="disallowed-library",
+                        file=relpath,
+                        where=loc,
+                        message=f"library '{lib}' is not allowed on this server",
+                    )
+                )
+
     return findings
 
 
@@ -182,11 +299,7 @@ def compile_plan_files(
 
     allowed_set: set[str] | None = None
     if allowed_libraries is not None:
-        allowed_set = set()
-        for lib in allowed_libraries:
-            if not isinstance(lib, str) or not lib or "/" in lib or "\\" in lib:
-                raise InputValidationError(f"invalid allowed library name: {lib!r}")
-            allowed_set.add(lib)
+        allowed_set = {validate_identifier(lib, "allowed library name") for lib in allowed_libraries}
 
     with tempfile.TemporaryDirectory(prefix="alica_compile_") as tmp_dir:
         for norm_path, content in validated:
@@ -237,10 +350,9 @@ def compile_plan_files(
         }
 
     findings = list(check_docs(docs))
-    if allowed_set is not None:
-        findings.extend(_check_allowed_libraries(docs, allowed_set))
-        order = {"error": 0, "warning": 1}
-        findings.sort(key=lambda f: (f.file, order[f.severity], f.code, f.where, f.message))
+    findings.extend(_check_hosted_constraints(docs, allowed_set))
+    order = {"error": 0, "warning": 1}
+    findings.sort(key=lambda f: (f.file, order.get(f.severity, 2), f.code, f.where, f.message))
 
     has_errors = any(f.severity == "error" for f in findings)
     playable = (not has_errors) and (not (strict and bool(findings)))
@@ -248,7 +360,10 @@ def compile_plan_files(
     master_plans = sorted(
         doc.data["name"]
         for doc in docs
-        if doc.kind == "plan" and isinstance(doc.data, dict) and doc.data.get("masterPlan") is True and isinstance(doc.data.get("name"), str)
+        if doc.kind == "plan"
+        and isinstance(doc.data, dict)
+        and doc.data.get("masterPlan") is True
+        and isinstance(doc.data.get("name"), str)
     )
     role_sets = sorted(
         doc.data["name"]

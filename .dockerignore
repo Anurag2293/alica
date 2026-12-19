@@ -1,0 +1,8 @@
+build/
+install/
+log/
+.pytest_cache/
+**/__pycache__/
+**/*.pyc
+packages/viewer/node_modules/
+packages/viewer/dist/

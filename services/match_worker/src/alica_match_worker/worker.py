@@ -11,21 +11,24 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable, Iterator
 
 import yaml
 
 VALID_IDENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-ALLOWED_PLAN_EXTS = frozenset({".pml", ".beh", ".pty", ".plh", ".tsk", ".cnd", ".rst"})
+ALLOWED_PLAN_EXTS = frozenset({".pml", ".beh", ".pty", ".tsk", ".cnd", ".rst"})
+EXPR_LIBRARY = "alica_expr"
 MAX_PLAN_FILES_PER_TEAM = 256
 UINT64_MAX = (1 << 64) - 1
 INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
 MAX_ERROR_CHARS = 2000
+TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
 
 
 class MatchJobValidationError(ValueError):
@@ -40,6 +43,10 @@ class WorkerExecutionError(RuntimeError):
     """Raised when executing alica_sim_run or uploading the replay fails."""
 
 
+class TransientBackendError(WorkerExecutionError):
+    """Raised when a transient network or 5xx error prevents talking to Convex."""
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
     match_id: str
@@ -47,6 +54,7 @@ class WorkerConfig:
     worker_token: str
     sim_bin: str = "alica_sim_run"
     plugin_paths: tuple[str, ...] = ()
+    allowed_libraries: tuple[str, ...] | None = None
     timeout_seconds: float = 120.0
     http_timeout_seconds: float = 30.0
 
@@ -73,6 +81,46 @@ def _validate_plan_relpath(relpath: Any) -> str:
     if ext not in ALLOWED_PLAN_EXTS:
         raise MatchJobValidationError(f"disallowed plan file extension: {normalized!r}")
     return normalized
+
+
+def _iter_library_names(node: Any, path: str) -> Iterator[tuple[str, Any]]:
+    if isinstance(node, dict):
+        if "libraryName" in node:
+            yield path, node["libraryName"]
+        for key, value in node.items():
+            if key == "libraryName":
+                continue
+            child = f"{path}.{key}" if path else str(key)
+            yield from _iter_library_names(value, child)
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            yield from _iter_library_names(item, f"{path}[{idx}]")
+
+
+def _validate_plan_file_content(
+    relpath: str,
+    content: str,
+    *,
+    allowed_libraries: set[str] | None,
+) -> None:
+    """Validate compiled plan JSON structure and ensure every libraryName is safe."""
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError as err:
+        raise MatchJobValidationError(f"plan file {relpath!r} is not valid JSON: {err}") from err
+    if not isinstance(parsed, dict):
+        raise MatchJobValidationError(f"plan file {relpath!r} must contain a JSON object")
+
+    permitted = (allowed_libraries | {EXPR_LIBRARY}) if allowed_libraries is not None else None
+    for loc, lib in _iter_library_names(parsed, relpath):
+        if lib is None or lib == "":
+            continue
+        if not isinstance(lib, str) or not VALID_IDENT_RE.match(lib):
+            raise MatchJobValidationError(
+                f"invalid libraryName {lib!r} at {loc}: must match {VALID_IDENT_RE.pattern!r}"
+            )
+        if permitted is not None and lib not in permitted:
+            raise MatchJobValidationError(f"disallowed libraryName {lib!r} at {loc}")
 
 
 def _parse_uint64(value: Any, field: str) -> int:
@@ -112,10 +160,18 @@ def _require_positive_float(value: Any, field: str) -> float:
     return val
 
 
-def validate_match_job(job: Any) -> dict[str, Any]:
+def validate_match_job(
+    job: Any,
+    *,
+    allowed_libraries: Iterable[str] | None = None,
+) -> dict[str, Any]:
     """Validate and normalize a match job payload returned by Convex."""
     if not isinstance(job, dict):
         raise MatchJobValidationError("match job payload must be a JSON object")
+
+    allowed_set: set[str] | None = None
+    if allowed_libraries is not None:
+        allowed_set = {_validate_identifier(lib, "allowed_libraries") for lib in allowed_libraries}
 
     match_id = job.get("matchId")
     if not isinstance(match_id, str) or not match_id:
@@ -172,6 +228,7 @@ def validate_match_job(job: Any) -> dict[str, Any]:
             seen_lower.add(norm_rel.lower())
             if not isinstance(content, str):
                 raise MatchJobValidationError(f"teams[{t_idx}].planFiles[{norm_rel!r}] must be a string")
+            _validate_plan_file_content(norm_rel, content, allowed_libraries=allowed_set)
             plan_files[norm_rel] = content
 
         raw_players = raw_team.get("players")
@@ -275,40 +332,60 @@ def _validate_http_url(url: str, label: str) -> str:
 class ConvexWorkerClient:
     """Minimal stdlib HTTP client for Convex worker endpoints."""
 
-    def __init__(self, base_url: str, token: str, timeout: float = 30.0):
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        timeout: float = 30.0,
+        max_retries: int = 3,
+        retry_backoff_seconds: float = 0.5,
+    ):
         self.base_url = _validate_http_url(base_url.rstrip("/"), "Convex site")
         self.token = token
         self.timeout = timeout
+        self.max_retries = max(1, max_retries)
+        self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
 
-    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(self, path: str, payload: dict[str, Any], *, retries: int = 1) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.token}",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as err:
-            err_body = err.read().decode("utf-8", errors="replace")[:500]
-            if err.code == 409:
-                raise MatchAlreadyHandledError(err_body or "match already claimed or finished") from err
-            raise WorkerExecutionError(f"HTTP {err.code} from {path}: {err_body}") from err
-        except urllib.error.URLError as err:
-            raise WorkerExecutionError(f"network error calling {path}: {err.reason}") from err
+        attempts = max(1, retries)
+        for attempt in range(attempts):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.token}",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as err:
+                err_body = err.read().decode("utf-8", errors="replace")[:500]
+                if err.code == 409:
+                    raise MatchAlreadyHandledError(err_body or "match already claimed or finished") from err
+                if err.code in TRANSIENT_HTTP_CODES:
+                    if attempt + 1 < attempts:
+                        time.sleep(self.retry_backoff_seconds * (2**attempt))
+                        continue
+                    raise TransientBackendError(f"HTTP {err.code} from {path}: {err_body}") from err
+                raise WorkerExecutionError(f"HTTP {err.code} from {path}: {err_body}") from err
+            except urllib.error.URLError as err:
+                if attempt + 1 < attempts:
+                    time.sleep(self.retry_backoff_seconds * (2**attempt))
+                    continue
+                raise TransientBackendError(f"network error calling {path}: {err.reason}") from err
+        raise TransientBackendError(f"exhausted retries calling {path}")  # pragma: no cover
 
     def claim_match(self, match_id: str) -> dict[str, Any]:
-        return self._post_json("/api/worker/claim", {"matchId": match_id})
+        return self._post_json("/api/worker/claim", {"matchId": match_id}, retries=1)
 
     def create_upload_url(self, match_id: str) -> str:
-        data = self._post_json("/api/worker/upload-url", {"matchId": match_id})
+        data = self._post_json("/api/worker/upload-url", {"matchId": match_id}, retries=self.max_retries)
         upload_url = data.get("uploadUrl")
         if not isinstance(upload_url, str) or not upload_url:
             raise WorkerExecutionError("Convex upload-url endpoint did not return uploadUrl")
@@ -317,24 +394,34 @@ class ConvexWorkerClient:
     def upload_replay(self, upload_url: str, replay_path: str) -> str:
         _validate_http_url(upload_url, "upload")
         file_size = os.path.getsize(replay_path)
-        with open(replay_path, "rb") as handle:
-            req = urllib.request.Request(
-                upload_url,
-                data=handle,
-                headers={
-                    "Content-Type": "application/x-ndjson",
-                    "Content-Length": str(file_size),
-                },
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=max(self.timeout, 60.0)) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as err:
-                err_body = err.read().decode("utf-8", errors="replace")[:500]
-                raise WorkerExecutionError(f"HTTP {err.code} uploading replay: {err_body}") from err
-            except urllib.error.URLError as err:
-                raise WorkerExecutionError(f"network error uploading replay: {err.reason}") from err
+        for attempt in range(self.max_retries):
+            with open(replay_path, "rb") as handle:
+                req = urllib.request.Request(
+                    upload_url,
+                    data=handle,
+                    headers={
+                        "Content-Type": "application/x-ndjson",
+                        "Content-Length": str(file_size),
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=max(self.timeout, 60.0)) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    break
+                except urllib.error.HTTPError as err:
+                    err_body = err.read().decode("utf-8", errors="replace")[:500]
+                    if err.code in TRANSIENT_HTTP_CODES:
+                        if attempt + 1 < self.max_retries:
+                            time.sleep(self.retry_backoff_seconds * (2**attempt))
+                            continue
+                        raise TransientBackendError(f"HTTP {err.code} uploading replay: {err_body}") from err
+                    raise WorkerExecutionError(f"HTTP {err.code} uploading replay: {err_body}") from err
+                except urllib.error.URLError as err:
+                    if attempt + 1 < self.max_retries:
+                        time.sleep(self.retry_backoff_seconds * (2**attempt))
+                        continue
+                    raise TransientBackendError(f"network error uploading replay: {err.reason}") from err
 
         storage_id = data.get("storageId")
         if not isinstance(storage_id, str) or not storage_id:
@@ -342,7 +429,7 @@ class ConvexWorkerClient:
         return storage_id
 
     def complete_match(self, payload: dict[str, Any]) -> None:
-        self._post_json("/api/worker/complete", payload)
+        self._post_json("/api/worker/complete", payload, retries=self.max_retries)
 
 
 def execute_match_locally(
@@ -350,12 +437,13 @@ def execute_match_locally(
     *,
     sim_bin: str,
     plugin_paths: tuple[str, ...],
+    allowed_libraries: Iterable[str] | None = None,
     timeout_seconds: float,
     out_replay_path: str,
     work_root: str,
 ) -> dict[str, Any]:
     """Materialize team plans + match.yaml in work_root and run alica_sim_run."""
-    validated = validate_match_job(job)
+    validated = validate_match_job(job, allowed_libraries=allowed_libraries)
     trusted_libs = [os.path.abspath(p) for p in plugin_paths if p]
 
     yaml_teams: list[dict[str, Any]] = []
@@ -433,8 +521,9 @@ def run_match_job(config: WorkerConfig, client: ConvexWorkerClient | None = None
     )
 
     raw_job = api.claim_match(config.match_id)
+    reporting_completion = False
     try:
-        validated_job = validate_match_job(raw_job)
+        validated_job = validate_match_job(raw_job, allowed_libraries=config.allowed_libraries)
         if validated_job["matchId"] != config.match_id:
             raise MatchJobValidationError(
                 f"claimed matchId {validated_job['matchId']!r} does not match requested {config.match_id!r}"
@@ -445,6 +534,7 @@ def run_match_job(config: WorkerConfig, client: ConvexWorkerClient | None = None
                 validated_job,
                 sim_bin=config.sim_bin,
                 plugin_paths=config.plugin_paths,
+                allowed_libraries=config.allowed_libraries,
                 timeout_seconds=config.timeout_seconds,
                 out_replay_path=replay_path,
                 work_root=tmp_dir,
@@ -461,9 +551,13 @@ def run_match_job(config: WorkerConfig, client: ConvexWorkerClient | None = None
             "result": summary["result"],
             "ticks": summary["ticks"],
         }
+        reporting_completion = True
         api.complete_match(completion)
         return completion
     except Exception as err:
+        if reporting_completion and isinstance(err, TransientBackendError):
+            # Do not overwrite a completed match with a permanent failure on transient network errors.
+            raise
         message = str(err).strip() or err.__class__.__name__
         if len(message) > MAX_ERROR_CHARS:
             message = message[:MAX_ERROR_CHARS]
@@ -489,6 +583,15 @@ def _parse_plugin_paths(cli_paths: list[str] | None, env_raw: str | None) -> tup
     return tuple(paths)
 
 
+def _parse_allowed_libraries(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    cleaned = [part.strip() for part in raw.split(",") if part.strip()]
+    for lib in cleaned:
+        _validate_identifier(lib, "ALICA_ALLOWED_LIBRARIES")
+    return tuple(cleaned)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a single hosted ALICA match job.")
     parser.add_argument("--match-id", default=os.environ.get("MATCH_ID"))
@@ -496,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token", default=os.environ.get("WORKER_TOKEN"))
     parser.add_argument("--sim-bin", default=os.environ.get("ALICA_SIM_RUN", "alica_sim_run"))
     parser.add_argument("--plugin-path", action="append", default=[])
+    parser.add_argument("--allowed-libraries", default=os.environ.get("ALICA_ALLOWED_LIBRARIES"))
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("MATCH_TIMEOUT_SECONDS", "120")))
     args = parser.parse_args(argv)
 
@@ -509,12 +613,19 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("alica-match-worker: --token or WORKER_TOKEN is required\n")
         return 2
 
+    try:
+        allowed_libs = _parse_allowed_libraries(args.allowed_libraries)
+    except MatchJobValidationError as err:
+        sys.stderr.write(f"alica-match-worker: {err}\n")
+        return 2
+
     config = WorkerConfig(
         match_id=args.match_id,
         convex_site_url=args.convex_url,
         worker_token=args.token,
         sim_bin=args.sim_bin,
         plugin_paths=_parse_plugin_paths(args.plugin_path, os.environ.get("ALICA_PLUGIN_PATH")),
+        allowed_libraries=allowed_libs,
         timeout_seconds=args.timeout,
     )
 
