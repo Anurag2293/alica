@@ -1,0 +1,244 @@
+.alica-viewer {
+  --alica-viewer-bg: #0f172a;
+  --alica-viewer-surface: #1e293b;
+  --alica-viewer-border: #334155;
+  --alica-viewer-text: #f1f5f9;
+  --alica-viewer-muted: #94a3b8;
+  --alica-viewer-accent: #38bdf8;
+  --alica-viewer-accent-text: #0f172a;
+
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  background: var(--alica-viewer-bg);
+  color: var(--alica-viewer-text);
+  border: 1px solid var(--alica-viewer-border);
+  border-radius: 0.75rem;
+  padding: 0.875rem;
+  font-family: system-ui, -apple-system, sans-serif;
+}
+
+.alica-viewer__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.alica-viewer__header-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.alica-viewer__title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.alica-viewer__title {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.alica-viewer__badge {
+  font-size: 0.75rem;
+  color: var(--alica-viewer-muted);
+  background: var(--alica-viewer-surface);
+  border: 1px solid var(--alica-viewer-border);
+  border-radius: 999px;
+  padding: 0.125rem 0.5rem;
+}
+
+.alica-viewer__info {
+  background: var(--alica-viewer-surface);
+  border: 1px solid var(--alica-viewer-border);
+  border-radius: 0.5rem;
+  padding: 0.625rem 0.75rem;
+  font-size: 0.8125rem;
+}
+
+.alica-viewer__info-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.5rem 1rem;
+  margin: 0;
+}
+
+.alica-viewer__info-grid dt {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--alica-viewer-muted);
+}
+
+.alica-viewer__info-grid dd {
+  margin: 0.125rem 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.75rem;
+  word-break: break-all;
+}
+
+.alica-viewer__body {
+  display: flex;
+  gap: 0.75rem;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.alica-viewer__stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #020617;
+  border: 1px solid var(--alica-viewer-border);
+  border-radius: 0.5rem;
+  overflow: hidden;
+}
+
+.alica-viewer__empty {
+  padding: 2.5rem 1rem;
+  color: var(--alica-viewer-muted);
+  font-size: 0.875rem;
+}
+
+.alica-viewer__sidebar {
+  flex: 0 0 16rem;
+  background: var(--alica-viewer-surface);
+  border: 1px solid var(--alica-viewer-border);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  font-size: 0.8125rem;
+}
+
+.alica-viewer__controls {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.alica-viewer__transport,
+.alica-viewer__speeds {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.alica-viewer__clock {
+  display: flex;
+  flex-direction: column;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8125rem;
+  line-height: 1.2;
+  min-width: 8.5rem;
+}
+
+.alica-viewer__tick {
+  font-size: 0.7rem;
+  color: var(--alica-viewer-muted);
+}
+
+.alica-viewer__scrubber {
+  flex: 1 1 14rem;
+  min-width: 10rem;
+}
+
+.alica-viewer__scrubber-track {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 0.35rem 0;
+}
+
+.alica-viewer__range {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--alica-viewer-accent);
+  cursor: pointer;
+}
+
+.alica-viewer__range:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.alica-viewer__events {
+  position: relative;
+  height: 0.65rem;
+  margin-top: 0.2rem;
+}
+
+.alica-viewer__event-marker {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  width: 0.55rem;
+  height: 0.55rem;
+  padding: 0;
+  border: 1px solid var(--alica-viewer-bg);
+  border-radius: 999px;
+  background: var(--alica-viewer-accent);
+  cursor: pointer;
+}
+
+.alica-viewer__event-marker:hover,
+.alica-viewer__event-marker:focus-visible {
+  transform: translateX(-50%) scale(1.3);
+  outline: 2px solid var(--alica-viewer-text);
+  outline-offset: 1px;
+}
+
+.alica-viewer__btn {
+  appearance: none;
+  border: 1px solid var(--alica-viewer-border);
+  background: var(--alica-viewer-surface);
+  color: var(--alica-viewer-text);
+  border-radius: 0.375rem;
+  padding: 0.35rem 0.6rem;
+  font-size: 0.8125rem;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.alica-viewer__btn:hover:not(:disabled) {
+  border-color: var(--alica-viewer-accent);
+}
+
+.alica-viewer__btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.alica-viewer__btn--primary {
+  background: var(--alica-viewer-accent);
+  border-color: var(--alica-viewer-accent);
+  color: var(--alica-viewer-accent-text);
+  font-weight: 600;
+  min-width: 4.25rem;
+}
+
+.alica-viewer__btn--active {
+  border-color: var(--alica-viewer-accent);
+  color: var(--alica-viewer-accent);
+}
+
+.alica-viewer__btn--subtle {
+  font-size: 0.75rem;
+  color: var(--alica-viewer-muted);
+}
+
+@media (max-width: 720px) {
+  .alica-viewer__body {
+    flex-direction: column;
+  }
+
+  .alica-viewer__sidebar {
+    flex: 1 1 auto;
+  }
+}

@@ -41,6 +41,25 @@ jobs:
         run: uv run pytest
         env:
           ALICA_LOAD_PLANS_REQUIRED: "1"
+  viewer_test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/viewer/package-lock.json
+      - name: Install, test and build @alica/viewer
+        working-directory: packages/viewer
+        run: |
+          npm ci
+          npm test
+          npm run typecheck
+          npm run build
   ROS2_build_test:
     runs-on: "${{ matrix.os }}"
     timeout-minutes: 15
