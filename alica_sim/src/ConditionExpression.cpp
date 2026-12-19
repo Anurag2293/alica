@@ -441,57 +441,36 @@ uint64_t absInt64(int64_t v)
     return static_cast<uint64_t>(-v);
 }
 
-std::optional<ExprValue> evalSignedIntArith(NodeKind op, int64_t a, int64_t b)
+struct SignedMag
 {
-    int64_t res = 0;
-    if (op == NodeKind::Add && !__builtin_add_overflow(a, b, &res)) {
-        return ExprValue{res};
+    bool neg = false;
+    uint64_t mag = 0;
+};
+
+std::optional<SignedMag> toSignedMag(const ExprValue& v)
+{
+    if (const auto* i = std::get_if<int64_t>(&v)) {
+        return SignedMag{*i < 0, absInt64(*i)};
     }
-    if (op == NodeKind::Sub && !__builtin_sub_overflow(a, b, &res)) {
-        return ExprValue{res};
-    }
-    if (op == NodeKind::Mul && !__builtin_mul_overflow(a, b, &res)) {
-        return ExprValue{res};
-    }
-    if (op == NodeKind::Mod) {
-        if (b == 0) {
-            return ExprValue{std::monostate{}};
-        }
-        if (a == std::numeric_limits<int64_t>::min() && b == -1) {
-            return ExprValue{int64_t{0}};
-        }
-        return ExprValue{a % b};
+    if (const auto* u = std::get_if<uint64_t>(&v)) {
+        return SignedMag{false, *u};
     }
     return std::nullopt;
 }
 
-std::optional<ExprValue> evalUnsignedIntArith(NodeKind op, uint64_t a, uint64_t b)
+std::optional<ExprValue> fromSignedMag(bool neg, uint64_t mag)
 {
-    uint64_t res = 0;
-    if (op == NodeKind::Add && !__builtin_add_overflow(a, b, &res)) {
-        return ExprValue{res};
+    if (!neg || mag == 0) {
+        if (mag <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return ExprValue{static_cast<int64_t>(mag)};
+        }
+        return ExprValue{mag};
     }
-    if (op == NodeKind::Sub) {
-        if (a >= b) {
-            return ExprValue{a - b};
-        }
-        const uint64_t diff = b - a;
-        if (diff <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-            return ExprValue{-static_cast<int64_t>(diff)};
-        }
-        if (diff == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) {
-            return ExprValue{std::numeric_limits<int64_t>::min()};
-        }
-        return std::nullopt;
+    if (mag <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return ExprValue{-static_cast<int64_t>(mag)};
     }
-    if (op == NodeKind::Mul && !__builtin_mul_overflow(a, b, &res)) {
-        return ExprValue{res};
-    }
-    if (op == NodeKind::Mod) {
-        if (b == 0) {
-            return ExprValue{std::monostate{}};
-        }
-        return ExprValue{a % b};
+    if (mag == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) {
+        return ExprValue{std::numeric_limits<int64_t>::min()};
     }
     return std::nullopt;
 }
@@ -501,64 +480,45 @@ std::optional<ExprValue> evalExactIntArith(NodeKind op, const ExprValue& lhs, co
     if (op == NodeKind::Div) {
         return std::nullopt;
     }
-    const bool lhsInt = std::holds_alternative<int64_t>(lhs) || std::holds_alternative<uint64_t>(lhs);
-    const bool rhsInt = std::holds_alternative<int64_t>(rhs) || std::holds_alternative<uint64_t>(rhs);
-    if (!lhsInt || !rhsInt) {
+    const auto a = toSignedMag(lhs);
+    const auto b = toSignedMag(rhs);
+    if (!a || !b) {
         return std::nullopt;
     }
-    if (std::holds_alternative<int64_t>(lhs) && std::holds_alternative<int64_t>(rhs)) {
-        return evalSignedIntArith(op, std::get<int64_t>(lhs), std::get<int64_t>(rhs));
-    }
-    if (std::holds_alternative<uint64_t>(lhs) && std::holds_alternative<uint64_t>(rhs)) {
-        return evalUnsignedIntArith(op, std::get<uint64_t>(lhs), std::get<uint64_t>(rhs));
-    }
 
-    // Mixed int64_t and uint64_t: keep exact integer arithmetic whenever representable in int64_t or uint64_t.
-    const bool lhsUnsigned = std::holds_alternative<uint64_t>(lhs);
-    const uint64_t u = lhsUnsigned ? std::get<uint64_t>(lhs) : std::get<uint64_t>(rhs);
-    const int64_t s = lhsUnsigned ? std::get<int64_t>(rhs) : std::get<int64_t>(lhs);
-    if (s >= 0) {
-        const uint64_t us = static_cast<uint64_t>(s);
-        return lhsUnsigned ? evalUnsignedIntArith(op, u, us) : evalUnsignedIntArith(op, us, u);
-    }
-    if (u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-        const int64_t iu = static_cast<int64_t>(u);
-        return lhsUnsigned ? evalSignedIntArith(op, iu, s) : evalSignedIntArith(op, s, iu);
-    }
-
-    // Here s < 0 and u > INT64_MAX.
-    const uint64_t absS = absInt64(s);
-    if (op == NodeKind::Add) {
-        // u + s == u - |s| >= 0 because u >= INT64_MAX + 1 >= |s|.
-        return ExprValue{u - absS};
-    }
-    if (op == NodeKind::Sub) {
-        if (lhsUnsigned) {
-            // u - s == u + |s|
-            uint64_t res = 0;
-            if (!__builtin_add_overflow(u, absS, &res)) {
-                return ExprValue{res};
+    if (op == NodeKind::Add || op == NodeKind::Sub) {
+        const bool bNeg = (op == NodeKind::Sub && b->mag != 0) ? !b->neg : b->neg;
+        if (a->neg == bNeg) {
+            uint64_t sum = 0;
+            if (__builtin_add_overflow(a->mag, b->mag, &sum)) {
+                return std::nullopt;
             }
+            return fromSignedMag(a->neg, sum);
+        }
+        if (a->mag >= b->mag) {
+            return fromSignedMag(a->neg, a->mag - b->mag);
+        }
+        return fromSignedMag(bNeg, b->mag - a->mag);
+    }
+
+    if (op == NodeKind::Mul) {
+        if (a->mag == 0 || b->mag == 0) {
+            return ExprValue{int64_t{0}};
+        }
+        uint64_t prod = 0;
+        if (__builtin_mul_overflow(a->mag, b->mag, &prod)) {
             return std::nullopt;
         }
-        // s - u < -INT64_MAX - 1: cannot fit in int64_t.
-        return std::nullopt;
+        return fromSignedMag(a->neg != b->neg, prod);
     }
-    if (op == NodeKind::Mul) {
-        // |s| >= 1 and u >= INT64_MAX + 1: only fits in int64_t when s == -1 and u == INT64_MAX + 1.
-        if (s == -1 && u == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) {
-            return ExprValue{std::numeric_limits<int64_t>::min()};
-        }
-        return std::nullopt;
-    }
+
     if (op == NodeKind::Mod) {
-        if (lhsUnsigned) {
-            // u % s (with s < 0): remainder has sign of positive dividend u.
-            return ExprValue{u % absS};
+        if (b->mag == 0) {
+            return ExprValue{std::monostate{}};
         }
-        // s % u (with s < 0, u >= |s|): 0 if u == |s|, else s.
-        return ExprValue{u == absS ? int64_t{0} : s};
+        return fromSignedMag(a->neg, a->mag % b->mag);
     }
+
     return std::nullopt;
 }
 

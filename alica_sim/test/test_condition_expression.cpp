@@ -56,6 +56,8 @@ TEST(ConditionExpressionTest, ExactIntegerAndMixedComparisons)
         w.set("big_a", int64_t{9007199254740993LL});
         w.set("big_b", int64_t{9007199254740992LL});
         w.set("big_u", uint64_t{9007199254740993ULL});
+        w.set("seq_max_i64", uint64_t{9223372036854775807ULL});
+        w.set("offset_neg2", int64_t{-2});
         w.set("max_u", std::numeric_limits<uint64_t>::max());
         w.set("neg", int64_t{-1});
         w.set("zero_u", uint64_t{0});
@@ -75,6 +77,9 @@ TEST(ConditionExpressionTest, ExactIntegerAndMixedComparisons)
     EXPECT_TRUE(ConditionExpression::parse("big_u - 1 == big_b").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("max_u + neg < max_u").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("max_u % -2 == 1").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("seq_max_i64 - offset_neg2 > seq_max_i64").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("(seq_max_i64 - offset_neg2) % 2 == 1").evaluate(&bb, nullptr, nullptr));
+    EXPECT_TRUE(ConditionExpression::parse("min_i64 * -1 > seq_max_i64").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("neg < zero_u").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("zero_u > neg").evaluate(&bb, nullptr, nullptr));
     EXPECT_TRUE(ConditionExpression::parse("min_i64 == -9223372036854775808").evaluate(&bb, nullptr, nullptr));
