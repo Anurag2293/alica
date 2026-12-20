@@ -22,6 +22,7 @@ import {
   TERMINAL_KEY_RE,
   type TerminalKind,
   type TransitionDef,
+  YAML_STRINGIFY_OPTIONS,
   dict,
   dupKeys,
   ensureYamlMap,
@@ -60,7 +61,22 @@ function cloneLayout(
     for (const [k, pt] of Object.entries(planLayout.states)) {
       ownSet(states, k, { x: pt.x, y: pt.y });
     }
-    ownSet(out, planName, { entryPoints, states });
+    let transitions: Record<string, Point2D[]> | undefined;
+    if (planLayout.transitions) {
+      transitions = dict<Point2D[]>();
+      for (const [k, pts] of Object.entries(planLayout.transitions)) {
+        ownSet(
+          transitions,
+          k,
+          pts.map((pt) => ({ x: pt.x, y: pt.y }))
+        );
+      }
+    }
+    ownSet(out, planName, {
+      entryPoints,
+      states,
+      ...(transitions ? { transitions } : {}),
+    });
   }
   return out;
 }
@@ -95,7 +111,7 @@ function mutateYamlProject(
   const res = mutate(doc, root);
   if (res === false) return project;
 
-  const nextYaml = doc.toString({ lineWidth: 120 });
+  const nextYaml = doc.toString(YAML_STRINGIFY_OPTIONS);
   const parsed = parseAlicaYaml(nextYaml);
   if (!parsed.project) return project;
 
@@ -162,19 +178,23 @@ function readAstTransitions(planMap: YAMLMap): AstTransitionEntry[] {
 interface SyncMemberRef {
   trId: string | null;
   rawLabel: string;
+  node: unknown;
 }
 
 interface SyncSnapshot {
   membersBySync: Map<string, SyncMemberRef[]>;
   itemToId: WeakMap<YAMLMap, string>;
+  idToOldKey: Map<string, string>;
 }
 
 function snapshotPlanSyncs(planMap: YAMLMap): SyncSnapshot {
   const trs = readAstTransitions(planMap);
   const keyToId = new Map<string, string>();
+  const idToOldKey = new Map<string, string>();
   const itemToId = new WeakMap<YAMLMap, string>();
   for (const tr of trs) {
     keyToId.set(tr.key, tr.id);
+    idToOldKey.set(tr.id, tr.key);
     itemToId.set(tr.item, tr.id);
   }
 
@@ -192,51 +212,92 @@ function snapshotPlanSyncs(planMap: YAMLMap): SyncSnapshot {
           members.push({
             trId: keyToId.get(label) ?? null,
             rawLabel: label,
+            node: item,
           });
         }
       }
       membersBySync.set(sName, members);
     }
   }
-  return { membersBySync, itemToId };
+  return { membersBySync, itemToId, idToOldKey };
+}
+
+function remapLayoutTransitionBendPoints(
+  planLayout: PlanLayout | undefined,
+  oldToNew: Map<string, string>
+): void {
+  if (!planLayout?.transitions) return;
+  const nextTrs = dict<Point2D[]>();
+  for (const [oldKey, pts] of Object.entries(planLayout.transitions)) {
+    const mappedKey = oldToNew.get(oldKey);
+    if (mappedKey !== undefined) {
+      ownSet(nextTrs, mappedKey, pts);
+    }
+  }
+  planLayout.transitions = nextTrs;
 }
 
 function rewritePlanSyncLabels(
   doc: Document,
   planMap: YAMLMap,
   snapshot: SyncSnapshot
-): void {
-  const syncsNode = yamlMapGet(planMap, "synchronisations");
-  if (!isMap(syncsNode)) return;
-
+): Map<string, string> {
   const currentTrs = readAstTransitions(planMap);
   const idToNewKey = new Map<string, string>();
+  const oldToNew = new Map<string, string>();
   for (const tr of currentTrs) {
     const origId = snapshot.itemToId.get(tr.item);
     if (origId) {
       idToNewKey.set(origId, tr.key);
+      const oldKey = snapshot.idToOldKey.get(origId);
+      if (oldKey !== undefined) oldToNew.set(oldKey, tr.key);
     }
   }
+
+  const syncsNode = yamlMapGet(planMap, "synchronisations");
+  if (!isMap(syncsNode)) return oldToNew;
 
   for (const [sName, sVal] of yamlMapEntries(syncsNode)) {
     if (!isMap(sVal)) continue;
     const members = snapshot.membersBySync.get(sName);
     if (!members) continue;
-    const nextLabels: string[] = [];
+
+    const surviving: Array<{ node: unknown; label: string }> = [];
     for (const m of members) {
       if (m.trId === null) {
-        nextLabels.push(m.rawLabel);
+        surviving.push({ node: m.node, label: m.rawLabel });
       } else {
         const nextKey = idToNewKey.get(m.trId);
         if (nextKey !== undefined) {
-          nextLabels.push(nextKey);
+          surviving.push({ node: m.node, label: nextKey });
         }
       }
     }
-    const seq = new YAMLSeq();
-    seq.items = nextLabels.map((l) => new Scalar(l));
-    yamlMapSet(doc, sVal, "transitions", seq);
+
+    // Leave existing AST sequence untouched (preserving comments & flow/block style) when unchanged!
+    const unchanged =
+      surviving.length === members.length &&
+      surviving.every((s, idx) => s.label === members[idx]!.rawLabel);
+    if (unchanged) continue;
+
+    const existingSeq = yamlMapGet(sVal, "transitions");
+    const nextItems = surviving.map(({ node, label }) => {
+      if (isScalar(node)) {
+        node.value = label;
+        return node;
+      }
+      return new Scalar(label);
+    });
+    if (isSeq(existingSeq)) {
+      existingSeq.items = nextItems;
+    } else {
+      const seq = new YAMLSeq();
+      seq.items = nextItems;
+      yamlMapSet(doc, sVal, "transitions", seq);
+    }
   }
+
+  return oldToNew;
 }
 
 function ensureTaskInAst(doc: Document, root: YAMLMap, taskName: string): void {
@@ -498,6 +559,8 @@ export function renameState(
     return project;
   }
 
+  let transitionRemap = new Map<string, string>();
+
   return mutateYamlProject(
     project,
     (doc, root) => {
@@ -550,7 +613,7 @@ export function renameState(
         }
       }
 
-      rewritePlanSyncLabels(doc, planMap, syncSnap);
+      transitionRemap = rewritePlanSyncLabels(doc, planMap, syncSnap);
       return true;
     },
     (layout) => {
@@ -559,6 +622,7 @@ export function renameState(
         ownSet(planLayout.states, trimmed, ownGet(planLayout.states, oldName)!);
         ownDelete(planLayout.states, oldName);
       }
+      remapLayoutTransitionBendPoints(planLayout, transitionRemap);
     }
   );
 }
@@ -570,6 +634,8 @@ export function deleteState(
 ): AlicaProject {
   const plan = ownGet(project.plans, planName);
   if (!plan || !ownHas(plan.states, stateName)) return project;
+
+  let transitionRemap = new Map<string, string>();
 
   return mutateYamlProject(
     project,
@@ -605,13 +671,14 @@ export function deleteState(
         });
       }
 
-      rewritePlanSyncLabels(doc, planMap, syncSnap);
+      transitionRemap = rewritePlanSyncLabels(doc, planMap, syncSnap);
       return true;
     },
     (layout) => {
       const planLayout = ownGet(layout, planName);
       if (planLayout) {
         ownDelete(planLayout.states, stateName);
+        remapLayoutTransitionBendPoints(planLayout, transitionRemap);
       }
     }
   );
@@ -682,91 +749,102 @@ export function updateTransition(
   const idx = plan.transitions.findIndex((t) => t.id === transitionId);
   if (idx === -1) return project;
 
-  return mutateYamlProject(project, (doc, root) => {
-    const planMap = getPlanMap(root, planName);
-    if (!planMap) return false;
-    const syncSnap = snapshotPlanSyncs(planMap);
-    const trs = readAstTransitions(planMap);
-    const target = trs[idx];
-    if (!target) return false;
+  let transitionRemap = new Map<string, string>();
 
-    const nextFrom = patch.from ?? target.from;
-    const nextTo = patch.to ?? target.to;
-    if (!ownHas(plan.states, nextFrom) || !ownHas(plan.states, nextTo))
-      return false;
-    if (nextFrom !== target.from || nextTo !== target.to) {
-      const nextArrow = `${nextFrom} -> ${nextTo}`;
-      if (isScalar(target.pair.key)) {
-        target.pair.key.value = nextArrow;
-      } else {
-        target.pair.key = new Scalar(nextArrow);
-      }
-    }
+  return mutateYamlProject(
+    project,
+    (doc, root) => {
+      const planMap = getPlanMap(root, planName);
+      if (!planMap) return false;
+      const syncSnap = snapshotPlanSyncs(planMap);
+      const trs = readAstTransitions(planMap);
+      const target = trs[idx];
+      if (!target) return false;
 
-    const ensureBodyMap = (): YAMLMap => {
-      if (isMap(target.pair.value)) return target.pair.value;
-      const body = new YAMLMap();
-      const existingCond = scalarString(target.pair.value);
-      if (existingCond !== undefined) {
-        body.items.push(
-          new Pair(new Scalar("condition"), new Scalar(existingCond))
-        );
-      }
-      target.pair.value = body;
-      return body;
-    };
-
-    if ("condition" in patch) {
-      if (patch.condition === undefined) {
-        if (isMap(target.pair.value))
-          yamlMapDelete(target.pair.value, "condition");
-      } else if (
-        isScalar(target.pair.value) &&
-        !("expr" in patch) &&
-        !("in" in patch) &&
-        !("out" in patch)
-      ) {
-        target.pair.value.value = patch.condition;
-      } else {
-        yamlMapSet(doc, ensureBodyMap(), "condition", patch.condition);
-      }
-    }
-    if ("expr" in patch) {
-      const body = ensureBodyMap();
-      if (patch.expr === undefined) {
-        yamlMapDelete(body, "expr");
-      } else {
-        yamlMapSet(doc, body, "expr", patch.expr);
-      }
-    }
-    if ("in" in patch && patch.in) {
-      const body = ensureBodyMap();
-      if (Object.keys(patch.in).length === 0) {
-        yamlMapDelete(body, "in");
-      } else {
-        const inMap = new YAMLMap();
-        for (const [k, v] of Object.entries(patch.in)) {
-          inMap.items.push(new Pair(new Scalar(k), buildMappingNode(v)));
+      const nextFrom = patch.from ?? target.from;
+      const nextTo = patch.to ?? target.to;
+      if (!ownHas(plan.states, nextFrom) || !ownHas(plan.states, nextTo))
+        return false;
+      if (nextFrom !== target.from || nextTo !== target.to) {
+        const nextArrow = `${nextFrom} -> ${nextTo}`;
+        if (isScalar(target.pair.key)) {
+          target.pair.key.value = nextArrow;
+        } else {
+          target.pair.key = new Scalar(nextArrow);
         }
-        yamlMapSet(doc, body, "in", inMap);
       }
-    }
-    if ("out" in patch && patch.out) {
-      const body = ensureBodyMap();
-      if (Object.keys(patch.out).length === 0) {
-        yamlMapDelete(body, "out");
-      } else {
-        const outMap = new YAMLMap();
-        for (const [k, v] of Object.entries(patch.out)) {
-          outMap.items.push(new Pair(new Scalar(k), new Scalar(v)));
-        }
-        yamlMapSet(doc, body, "out", outMap);
-      }
-    }
 
-    rewritePlanSyncLabels(doc, planMap, syncSnap);
-    return true;
-  });
+      const ensureBodyMap = (): YAMLMap => {
+        if (isMap(target.pair.value)) return target.pair.value;
+        const body = new YAMLMap();
+        const existingCond = scalarString(target.pair.value);
+        if (existingCond !== undefined) {
+          body.items.push(
+            new Pair(new Scalar("condition"), new Scalar(existingCond))
+          );
+        }
+        target.pair.value = body;
+        return body;
+      };
+
+      if ("condition" in patch) {
+        if (patch.condition === undefined) {
+          if (isMap(target.pair.value))
+            yamlMapDelete(target.pair.value, "condition");
+        } else if (
+          isScalar(target.pair.value) &&
+          !("expr" in patch) &&
+          !("in" in patch) &&
+          !("out" in patch)
+        ) {
+          target.pair.value.value = patch.condition;
+        } else {
+          yamlMapSet(doc, ensureBodyMap(), "condition", patch.condition);
+        }
+      }
+      if ("expr" in patch) {
+        const body = ensureBodyMap();
+        if (patch.expr === undefined) {
+          yamlMapDelete(body, "expr");
+        } else {
+          yamlMapSet(doc, body, "expr", patch.expr);
+        }
+      }
+      if ("in" in patch && patch.in) {
+        const body = ensureBodyMap();
+        if (Object.keys(patch.in).length === 0) {
+          yamlMapDelete(body, "in");
+        } else {
+          const inMap = new YAMLMap();
+          for (const [k, v] of Object.entries(patch.in)) {
+            inMap.items.push(new Pair(new Scalar(k), buildMappingNode(v)));
+          }
+          yamlMapSet(doc, body, "in", inMap);
+        }
+      }
+      if ("out" in patch && patch.out) {
+        const body = ensureBodyMap();
+        if (Object.keys(patch.out).length === 0) {
+          yamlMapDelete(body, "out");
+        } else {
+          const outMap = new YAMLMap();
+          for (const [k, v] of Object.entries(patch.out)) {
+            outMap.items.push(new Pair(new Scalar(k), new Scalar(v)));
+          }
+          yamlMapSet(doc, body, "out", outMap);
+        }
+      }
+
+      transitionRemap = rewritePlanSyncLabels(doc, planMap, syncSnap);
+      return true;
+    },
+    (layout) => {
+      remapLayoutTransitionBendPoints(
+        ownGet(layout, planName),
+        transitionRemap
+      );
+    }
+  );
 }
 
 export function deleteTransition(
@@ -779,22 +857,33 @@ export function deleteTransition(
   const idx = plan.transitions.findIndex((t) => t.id === transitionId);
   if (idx === -1) return project;
 
-  return mutateYamlProject(project, (doc, root) => {
-    const planMap = getPlanMap(root, planName);
-    if (!planMap) return false;
-    const syncSnap = snapshotPlanSyncs(planMap);
-    const trsNode = yamlMapGet(planMap, "transitions");
-    if (!isSeq(trsNode)) return false;
-    const trs = readAstTransitions(planMap);
-    const target = trs[idx];
-    if (!target) return false;
-    const seqIdx = trsNode.items.indexOf(target.item);
-    if (seqIdx === -1) return false;
-    trsNode.items.splice(seqIdx, 1);
+  let transitionRemap = new Map<string, string>();
 
-    rewritePlanSyncLabels(doc, planMap, syncSnap);
-    return true;
-  });
+  return mutateYamlProject(
+    project,
+    (doc, root) => {
+      const planMap = getPlanMap(root, planName);
+      if (!planMap) return false;
+      const syncSnap = snapshotPlanSyncs(planMap);
+      const trsNode = yamlMapGet(planMap, "transitions");
+      if (!isSeq(trsNode)) return false;
+      const trs = readAstTransitions(planMap);
+      const target = trs[idx];
+      if (!target) return false;
+      const seqIdx = trsNode.items.indexOf(target.item);
+      if (seqIdx === -1) return false;
+      trsNode.items.splice(seqIdx, 1);
+
+      transitionRemap = rewritePlanSyncLabels(doc, planMap, syncSnap);
+      return true;
+    },
+    (layout) => {
+      remapLayoutTransitionBendPoints(
+        ownGet(layout, planName),
+        transitionRemap
+      );
+    }
+  );
 }
 
 export function addEntryPoint(
@@ -1519,6 +1608,15 @@ export function extractStatesToSubplan(
     return project;
   }
 
+  // Reject cuts that contain multiple parent entry-point initial states, because
+  // redirecting them to one wrapper state puts two entry points on one state.
+  const selectedEntryPoints = parent.entryPoints.filter((ep) =>
+    selected.has(ep.state)
+  );
+  if (selectedEntryPoints.length > 1) {
+    return project;
+  }
+
   // Classify parent transitions and validate synchronisation cuts.
   const trClass = new Map<string, "internal" | "boundary" | "external">();
   for (const tr of parent.transitions) {
@@ -1605,6 +1703,9 @@ export function extractStatesToSubplan(
     );
     if (incoming) initialState = incoming.to;
   }
+
+  let parentTrRemap = new Map<string, string>();
+  let subTrRemap = new Map<string, string>();
 
   return mutateYamlProject(
     project,
@@ -1772,16 +1873,64 @@ export function extractStatesToSubplan(
       yamlMapSet(doc, plansMap, subName, subPlanMap);
 
       // Rewrite synchronisation transition labels in both parent and subplan using preserved transition IDs!
-      rewritePlanSyncLabels(doc, parentMap, syncSnap);
-      rewritePlanSyncLabels(doc, subPlanMap, syncSnap);
+      parentTrRemap = rewritePlanSyncLabels(doc, parentMap, syncSnap);
+      subTrRemap = rewritePlanSyncLabels(doc, subPlanMap, syncSnap);
       return true;
     },
     (layout, nextProject) => {
       const nextSub = ownGet(nextProject.plans, subName);
       const nextParent = ownGet(nextProject.plans, parentPlanName);
-      if (nextSub) ownSet(layout, subName, computeAutoLayout(nextSub));
-      if (nextParent)
-        ownSet(layout, parentPlanName, computeAutoLayout(nextParent));
+      const prevParentLayout = ownGet(layout, parentPlanName);
+
+      if (nextSub) {
+        const subLayout = computeAutoLayout(nextSub);
+        if (prevParentLayout) {
+          for (const sName of selected) {
+            const oldPos = ownGet(prevParentLayout.states, sName);
+            if (oldPos) ownSet(subLayout.states, sName, { ...oldPos });
+          }
+          if (prevParentLayout.transitions) {
+            const subTrs = dict<Point2D[]>();
+            for (const [oldKey, pts] of Object.entries(
+              prevParentLayout.transitions
+            )) {
+              const mapped = subTrRemap.get(oldKey);
+              if (mapped !== undefined) ownSet(subTrs, mapped, pts);
+            }
+            if (Object.keys(subTrs).length > 0) {
+              subLayout.transitions = subTrs;
+            }
+          }
+        }
+        ownSet(layout, subName, subLayout);
+      }
+
+      if (nextParent) {
+        if (prevParentLayout) {
+          // Preserve hand-placed coordinates for all surviving states and entry points!
+          let sumX = 0;
+          let sumY = 0;
+          let count = 0;
+          for (const sName of selected) {
+            const oldPos = ownGet(prevParentLayout.states, sName);
+            if (oldPos) {
+              sumX += oldPos.x;
+              sumY += oldPos.y;
+              count++;
+            }
+            ownDelete(prevParentLayout.states, sName);
+          }
+          const fallbackWrapper = computeAutoLayout(nextParent).states[subName];
+          const wrapperPos =
+            count > 0
+              ? { x: Math.round(sumX / count), y: Math.round(sumY / count) }
+              : fallbackWrapper ?? { x: 280, y: 100 };
+          ownSet(prevParentLayout.states, subName, wrapperPos);
+          remapLayoutTransitionBendPoints(prevParentLayout, parentTrRemap);
+        } else {
+          ownSet(layout, parentPlanName, computeAutoLayout(nextParent));
+        }
+      }
     }
   );
 }

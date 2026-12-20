@@ -3,6 +3,7 @@ import {
   type BlackboardKeyDef,
   dict,
   getElementBlackboard,
+  getElementBlackboards,
   ownGet,
   ownHas,
   resolveCondition,
@@ -79,6 +80,7 @@ export function buildPlanDataFlow(
     state.children.forEach((child, idx) => {
       const colId = `state:${state.name}:child:${idx}:${child.ref}`;
       const childBb = getElementBlackboard(project, child.ref);
+      const childBoards = getElementBlackboards(project, child.ref);
       const target = resolveElementTarget(project, child.ref);
       columns.push({
         id: colId,
@@ -88,9 +90,45 @@ export function buildPlanDataFlow(
         keys: Object.values(childBb),
       });
 
+      const checkTargetBoards = (
+        childKey: string,
+        expectedType: string | undefined
+      ): { targetType?: string; reason?: string; mismatch: boolean } => {
+        if (childBoards.length === 0) {
+          return {
+            mismatch: true,
+            reason: `Unknown child key '${childKey}'`,
+          };
+        }
+        let seenType: string | undefined;
+        for (const { name: tName, blackboard: bb } of childBoards) {
+          const def = ownGet(bb, childKey);
+          if (!def) {
+            return {
+              targetType: seenType,
+              mismatch: true,
+              reason: `Unknown key '${tName}.${childKey}'`,
+            };
+          }
+          if (seenType === undefined) seenType = def.type;
+          if (
+            expectedType !== undefined &&
+            def.type !== "std::any" &&
+            expectedType !== def.type
+          ) {
+            return {
+              targetType: def.type,
+              mismatch: true,
+              reason: `${expectedType} ≠ ${def.type}`,
+            };
+          }
+        }
+        return { targetType: seenType, mismatch: false };
+      };
+
       for (const [childKey, mapping] of Object.entries(child.in)) {
-        const targetDef = ownGet(childBb, childKey);
         if (mapping.kind === "value") {
+          const checked = checkTargetBoards(childKey, undefined);
           wires.push({
             id: `w_${wireSeq++}`,
             direction: "in",
@@ -98,21 +136,17 @@ export function buildPlanDataFlow(
             literalValue: String(mapping.value ?? ""),
             targetColumnId: colId,
             targetKey: childKey,
-            targetType: targetDef?.type,
-            mismatch: !targetDef,
-            reason: !targetDef ? `Unknown key '${childKey}'` : undefined,
+            targetType: checked.targetType,
+            mismatch: checked.mismatch,
+            reason: checked.reason,
           });
         } else if (mapping.key) {
           const parentDef = ownGet(plan.blackboard, mapping.key);
-          const mismatch =
-            !parentDef || !targetDef || parentDef.type !== targetDef.type;
+          const checked = checkTargetBoards(childKey, parentDef?.type);
+          const mismatch = !parentDef || checked.mismatch;
           const reason = !parentDef
             ? `Missing plan key '${mapping.key}'`
-            : !targetDef
-            ? `Unknown child key '${childKey}'`
-            : parentDef.type !== targetDef.type
-            ? `${parentDef.type} ≠ ${targetDef.type}`
-            : undefined;
+            : checked.reason;
           wires.push({
             id: `w_${wireSeq++}`,
             direction: "in",
@@ -120,7 +154,7 @@ export function buildPlanDataFlow(
             targetColumnId: colId,
             targetKey: childKey,
             parentType: parentDef?.type,
-            targetType: targetDef?.type,
+            targetType: checked.targetType,
             mismatch,
             reason,
           });
@@ -129,16 +163,11 @@ export function buildPlanDataFlow(
 
       for (const [parentKey, childKey] of Object.entries(child.out)) {
         const parentDef = ownGet(plan.blackboard, parentKey);
-        const targetDef = ownGet(childBb, childKey);
-        const mismatch =
-          !parentDef || !targetDef || parentDef.type !== targetDef.type;
+        const checked = checkTargetBoards(childKey, parentDef?.type);
+        const mismatch = !parentDef || checked.mismatch;
         const reason = !parentDef
           ? `Missing plan key '${parentKey}'`
-          : !targetDef
-          ? `Unknown child key '${childKey}'`
-          : parentDef.type !== targetDef.type
-          ? `${targetDef.type} ≠ ${parentDef.type}`
-          : undefined;
+          : checked.reason;
         wires.push({
           id: `w_${wireSeq++}`,
           direction: "out",
@@ -146,7 +175,7 @@ export function buildPlanDataFlow(
           targetColumnId: colId,
           targetKey: childKey,
           parentType: parentDef?.type,
-          targetType: targetDef?.type,
+          targetType: checked.targetType,
           mismatch,
           reason,
         });
@@ -246,8 +275,19 @@ export function traceKeyAcrossHierarchy(
       flow: "in" | "out"
     ) => {
       const target = resolveElementTarget(project, childRef);
+      const childBoards = getElementBlackboards(project, childRef);
       const childBb = getElementBlackboard(project, childRef);
       const targetType = ownGet(childBb, childKey)?.type;
+      const anyBoardMismatch =
+        childBoards.length === 0 ||
+        childBoards.some(({ blackboard: bb }) => {
+          const def = ownGet(bb, childKey);
+          return (
+            !def ||
+            !parentType ||
+            (def.type !== "std::any" && parentType !== def.type)
+          );
+        });
       hops.push({
         direction: "down",
         fromPlan: cur.planName,
@@ -256,7 +296,7 @@ export function traceKeyAcrossHierarchy(
         toName: target.name,
         toKey: childKey,
         flow,
-        typeMismatch: !parentType || !targetType || parentType !== targetType,
+        typeMismatch: anyBoardMismatch,
         depth: cur.depth + 1,
       });
 
@@ -286,7 +326,10 @@ export function traceKeyAcrossHierarchy(
             toName: candTarget.name,
             toKey: childKey,
             flow,
-            typeMismatch: !targetType || !candType || targetType !== candType,
+            typeMismatch:
+              !parentType ||
+              !candType ||
+              (candType !== "std::any" && parentType !== candType),
             depth: cur.depth + 2,
           });
           const nextToken = `${candTarget.name}\0${childKey}`;
@@ -378,10 +421,12 @@ export function traceKeyAcrossHierarchy(
           const recordUpHop = (parentKey: string, flow: "in" | "out") => {
             const parentType = ownGet(parentPlan.blackboard, parentKey)?.type;
             if (viaPlantype !== null) {
-              const ptType = ownGet(
-                ownGet(project.plantypes, viaPlantype)?.blackboard,
-                cur.keyName
-              )?.type;
+              const ptBb = getElementBlackboard(project, viaPlantype);
+              const ptType = ownGet(ptBb, cur.keyName)?.type ?? childType;
+              const mismatchWithParent =
+                !parentType ||
+                !childType ||
+                (childType !== "std::any" && parentType !== childType);
               hops.push({
                 direction: "up",
                 fromPlan: cur.planName,
@@ -390,7 +435,10 @@ export function traceKeyAcrossHierarchy(
                 toName: viaPlantype,
                 toKey: cur.keyName,
                 flow,
-                typeMismatch: !ptType || !childType || ptType !== childType,
+                typeMismatch:
+                  !ptType ||
+                  !childType ||
+                  (ptType !== "std::any" && ptType !== childType),
                 depth: cur.depth + 1,
               });
               hops.push({
@@ -401,7 +449,7 @@ export function traceKeyAcrossHierarchy(
                 toName: parentPlan.name,
                 toKey: parentKey,
                 flow,
-                typeMismatch: !parentType || !ptType || parentType !== ptType,
+                typeMismatch: mismatchWithParent,
                 depth: cur.depth + 2,
               });
               const nextToken = `${parentPlan.name}\0${parentKey}`;

@@ -12,7 +12,7 @@ import {
   type PlanDef,
   type Point2D,
   dict,
-  getElementBlackboard,
+  getElementBlackboards,
   ownGet,
   ownSet,
   resolveElementTarget,
@@ -72,20 +72,43 @@ function childHasMappingError(
   outMap: PlanDef["states"][string]["children"][number]["out"]
 ): boolean {
   if (resolveElementTarget(project, ref).kind === "unknown") return true;
-  const childBb = getElementBlackboard(project, ref);
+  const childBoards = getElementBlackboards(project, ref);
+  if (
+    childBoards.length === 0 &&
+    (Object.keys(inMap).length > 0 || Object.keys(outMap).length > 0)
+  ) {
+    return true;
+  }
   for (const [childKey, mapping] of Object.entries(inMap)) {
-    const targetDef = ownGet(childBb, childKey);
-    if (!targetDef) return true;
-    if (mapping.kind === "key" && mapping.key) {
-      const parentDef = ownGet(plan.blackboard, mapping.key);
-      if (!parentDef || parentDef.type !== targetDef.type) return true;
+    const parentDef =
+      mapping.kind === "key" && mapping.key
+        ? ownGet(plan.blackboard, mapping.key)
+        : undefined;
+    if (mapping.kind === "key" && mapping.key && !parentDef) return true;
+    for (const { blackboard: childBb } of childBoards) {
+      const targetDef = ownGet(childBb, childKey);
+      if (!targetDef) return true;
+      if (
+        parentDef &&
+        targetDef.type !== "std::any" &&
+        parentDef.type !== targetDef.type
+      ) {
+        return true;
+      }
     }
   }
   for (const [parentKey, childKey] of Object.entries(outMap)) {
     const parentDef = ownGet(plan.blackboard, parentKey);
-    const targetDef = ownGet(childBb, childKey);
-    if (!parentDef || !targetDef || parentDef.type !== targetDef.type)
-      return true;
+    if (!parentDef) return true;
+    for (const { blackboard: childBb } of childBoards) {
+      const targetDef = ownGet(childBb, childKey);
+      if (
+        !targetDef ||
+        (targetDef.type !== "std::any" && parentDef.type !== targetDef.type)
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }

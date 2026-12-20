@@ -17,6 +17,12 @@ export const DEFAULT_SYNC_TIMEOUT = 10000;
 export const DEFAULT_TALK_TIMEOUT = 30;
 export const DEFAULT_BEHAVIOUR_FREQUENCY = 30;
 
+export const YAML_STRINGIFY_OPTIONS = {
+  lineWidth: 120,
+  indentSeq: false,
+  flowCollectionPadding: false,
+} as const;
+
 export const TERMINAL_KEY_RE = /^(success|failure)(?:\.([2-9]|[1-9][0-9]+))?$/;
 
 export type BlackboardAccess = "input" | "output" | "protected";
@@ -143,6 +149,7 @@ export interface Point2D {
 export interface PlanLayout {
   entryPoints: Record<string, Point2D>;
   states: Record<string, Point2D>;
+  transitions?: Record<string, Point2D[]>;
 }
 
 export interface AlicaProject {
@@ -291,11 +298,11 @@ export function parseNestedRef(raw: string): {
   const hashIdx = raw.indexOf("#");
   const beforeHash = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
   const idSuffix = hashIdx === -1 ? null : raw.slice(hashIdx);
-  const dotIdx = beforeHash.indexOf(".");
-  if (dotIdx !== -1) {
+  const slashIdx = beforeHash.lastIndexOf("/");
+  if (slashIdx !== -1) {
     return {
-      repoPrefix: beforeHash.slice(0, dotIdx),
-      name: beforeHash.slice(dotIdx + 1),
+      repoPrefix: beforeHash.slice(0, slashIdx),
+      name: beforeHash.slice(slashIdx + 1),
       idSuffix,
     };
   }
@@ -304,7 +311,7 @@ export function parseNestedRef(raw: string): {
 
 export function rewriteNestedRef(raw: string, newName: string): string {
   const parsed = parseNestedRef(raw);
-  const prefix = parsed.repoPrefix ? `${parsed.repoPrefix}.` : "";
+  const prefix = parsed.repoPrefix !== null ? `${parsed.repoPrefix}/` : "";
   return `${prefix}${newName}${parsed.idSuffix ?? ""}`;
 }
 
@@ -1024,6 +1031,16 @@ function parsePointPair(node: unknown): Point2D | null {
   return { x, y };
 }
 
+function parsePointList(node: unknown): Point2D[] | null {
+  if (!isSeq(node)) return null;
+  const pts: Point2D[] = [];
+  for (const item of node.items) {
+    const pt = parsePointPair(item);
+    if (pt) pts.push(pt);
+  }
+  return pts;
+}
+
 export function parseLayoutYaml(layoutYaml: string): {
   layout: Record<string, PlanLayout> | null;
   error: string | null;
@@ -1055,7 +1072,20 @@ export function parseLayoutYaml(layoutYaml: string): {
         if (pt) ownSet(states, stName, pt);
       }
     }
-    ownSet(out, planName, { entryPoints, states });
+    const trsNode = yamlMapGet(planNode, "transitions");
+    let transitions: Record<string, Point2D[]> | undefined;
+    if (isMap(trsNode)) {
+      transitions = dict<Point2D[]>();
+      for (const [trKey, ptsNode] of yamlMapEntries(trsNode)) {
+        const pts = parsePointList(ptsNode);
+        if (pts) ownSet(transitions, trKey, pts);
+      }
+    }
+    ownSet(out, planName, {
+      entryPoints,
+      states,
+      ...(transitions ? { transitions } : {}),
+    });
   }
   return { layout: out, error: null };
 }
@@ -1111,8 +1141,34 @@ export function serializeLayoutYaml(
       seq.items = [new Scalar(Math.round(pt.x)), new Scalar(Math.round(pt.y))];
       yamlMapSet(doc, stMap, stName, seq);
     }
+    if (planLayout.transitions !== undefined) {
+      if (Object.keys(planLayout.transitions).length === 0) {
+        yamlMapDelete(planMap, "transitions");
+      } else {
+        const trMap = ensureYamlMap(doc, planMap, "transitions");
+        for (const [trKey] of yamlMapEntries(trMap)) {
+          if (!ownHas(planLayout.transitions, trKey)) {
+            yamlMapDelete(trMap, trKey);
+          }
+        }
+        for (const [trKey, pts] of Object.entries(planLayout.transitions)) {
+          const outer = new YAMLSeq();
+          outer.flow = true;
+          outer.items = pts.map((pt) => {
+            const pairSeq = new YAMLSeq();
+            pairSeq.flow = true;
+            pairSeq.items = [
+              new Scalar(Math.round(pt.x)),
+              new Scalar(Math.round(pt.y)),
+            ];
+            return pairSeq;
+          });
+          yamlMapSet(doc, trMap, trKey, outer);
+        }
+      }
+    }
   }
-  return doc.toString({ lineWidth: 120 });
+  return doc.toString(YAML_STRINGIFY_OPTIONS);
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,6 +1217,51 @@ export function resolveElementKind(
   return resolveElementTarget(project, ref).kind;
 }
 
+export function getElementBlackboards(
+  project: AlicaProject,
+  ref: string
+): Array<{ name: string; blackboard: Record<string, BlackboardKeyDef> }> {
+  const { kind, name } = resolveElementTarget(project, ref);
+  if (kind === "plan") {
+    return [
+      { name, blackboard: ownGet(project.plans, name)?.blackboard ?? dict() },
+    ];
+  }
+  if (kind === "behaviour") {
+    return [
+      {
+        name,
+        blackboard: ownGet(project.behaviours, name)?.blackboard ?? dict(),
+      },
+    ];
+  }
+  if (kind === "placeholder") {
+    return [
+      {
+        name,
+        blackboard: ownGet(project.placeholders, name)?.blackboard ?? dict(),
+      },
+    ];
+  }
+  if (kind === "plantype") {
+    const pt = ownGet(project.plantypes, name);
+    if (!pt) return [];
+    const boards: Array<{
+      name: string;
+      blackboard: Record<string, BlackboardKeyDef>;
+    }> = [];
+    for (const candRef of pt.plans) {
+      const cand = resolveElementTarget(project, candRef);
+      if (cand.kind === "plan") {
+        const plan = ownGet(project.plans, cand.name);
+        if (plan) boards.push({ name: plan.name, blackboard: plan.blackboard });
+      }
+    }
+    return boards;
+  }
+  return [];
+}
+
 export function getElementBlackboard(
   project: AlicaProject,
   ref: string
@@ -1169,10 +1270,22 @@ export function getElementBlackboard(
   if (kind === "plan") return ownGet(project.plans, name)?.blackboard ?? dict();
   if (kind === "behaviour")
     return ownGet(project.behaviours, name)?.blackboard ?? dict();
-  if (kind === "plantype")
-    return ownGet(project.plantypes, name)?.blackboard ?? dict();
   if (kind === "placeholder")
     return ownGet(project.placeholders, name)?.blackboard ?? dict();
+  if (kind === "plantype") {
+    const pt = ownGet(project.plantypes, name);
+    const merged = dict<BlackboardKeyDef>();
+    const boards = getElementBlackboards(project, ref);
+    for (const { blackboard } of boards) {
+      for (const [k, def] of Object.entries(blackboard)) {
+        if (!ownHas(merged, k)) ownSet(merged, k, def);
+      }
+    }
+    if (pt && Object.keys(merged).length === 0) {
+      return pt.blackboard;
+    }
+    return merged;
+  }
   return dict();
 }
 
@@ -1430,19 +1543,8 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
           });
           continue;
         }
-        const childBb = getElementBlackboard(project, child.ref);
+        const childBoards = getElementBlackboards(project, child.ref);
         for (const [childKey, mapping] of Object.entries(child.in)) {
-          const targetDef = ownGet(childBb, childKey);
-          if (!targetDef) {
-            findings.push({
-              severity: "error",
-              code: "unknown-child-key",
-              plan: plan.name,
-              element: st.name,
-              message: `Mapping in '${child.ref}' targets unknown key '${childKey}'.`,
-            });
-            continue;
-          }
           if (mapping.kind === "key" && mapping.key) {
             const parentDef = ownGet(plan.blackboard, mapping.key);
             if (!parentDef) {
@@ -1453,20 +1555,40 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
                 element: st.name,
                 message: `Mapping '${childKey} <- ${mapping.key}' references unknown plan blackboard key '${mapping.key}'.`,
               });
-            } else if (parentDef.type !== targetDef.type) {
+            }
+          }
+          for (const { name: targetName, blackboard: childBb } of childBoards) {
+            const targetDef = ownGet(childBb, childKey);
+            if (!targetDef) {
               findings.push({
                 severity: "error",
-                code: "key-type-mismatch",
+                code: "unknown-child-key",
                 plan: plan.name,
                 element: st.name,
-                message: `Type mismatch mapping '${mapping.key}' (${parentDef.type}) to '${child.ref}.${childKey}' (${targetDef.type}).`,
+                message: `Mapping in '${targetName}' targets unknown key '${childKey}'.`,
               });
+              continue;
+            }
+            if (mapping.kind === "key" && mapping.key) {
+              const parentDef = ownGet(plan.blackboard, mapping.key);
+              if (
+                parentDef &&
+                targetDef.type !== "std::any" &&
+                parentDef.type !== targetDef.type
+              ) {
+                findings.push({
+                  severity: "error",
+                  code: "key-type-mismatch",
+                  plan: plan.name,
+                  element: st.name,
+                  message: `Type mismatch mapping '${mapping.key}' (${parentDef.type}) to '${targetName}.${childKey}' (${targetDef.type}).`,
+                });
+              }
             }
           }
         }
         for (const [parentKey, childKey] of Object.entries(child.out)) {
           const parentDef = ownGet(plan.blackboard, parentKey);
-          const childDef = ownGet(childBb, childKey);
           if (!parentDef) {
             findings.push({
               severity: "error",
@@ -1476,23 +1598,31 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
               message: `Output mapping '${parentKey} <- ${child.ref}.${childKey}' references unknown plan key '${parentKey}'.`,
             });
           }
-          if (!childDef) {
-            findings.push({
-              severity: "error",
-              code: "unknown-child-key",
-              plan: plan.name,
-              element: st.name,
-              message: `Output mapping references unknown child key '${child.ref}.${childKey}'.`,
-            });
-          }
-          if (parentDef && childDef && parentDef.type !== childDef.type) {
-            findings.push({
-              severity: "error",
-              code: "key-type-mismatch",
-              plan: plan.name,
-              element: st.name,
-              message: `Type mismatch on output '${child.ref}.${childKey}' (${childDef.type}) -> '${parentKey}' (${parentDef.type}).`,
-            });
+          for (const { name: targetName, blackboard: childBb } of childBoards) {
+            const childDef = ownGet(childBb, childKey);
+            if (!childDef) {
+              findings.push({
+                severity: "error",
+                code: "unknown-child-key",
+                plan: plan.name,
+                element: st.name,
+                message: `Output mapping references unknown child key '${targetName}.${childKey}'.`,
+              });
+              continue;
+            }
+            if (
+              parentDef &&
+              childDef.type !== "std::any" &&
+              parentDef.type !== childDef.type
+            ) {
+              findings.push({
+                severity: "error",
+                code: "key-type-mismatch",
+                plan: plan.name,
+                element: st.name,
+                message: `Type mismatch on output '${targetName}.${childKey}' (${childDef.type}) -> '${parentKey}' (${parentDef.type}).`,
+              });
+            }
           }
         }
       }

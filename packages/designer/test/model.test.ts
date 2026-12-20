@@ -16,6 +16,7 @@ import {
   deleteState,
   deleteTransition,
   extractStatesToSubplan,
+  moveStateNode,
   parseAlicaYaml,
   parseLayoutYaml,
   renameElementProjectWide,
@@ -163,10 +164,12 @@ describe("@alica/designer model, dataflow, and operations", () => {
     // No-op round trip is byte-identical
     expect(serializeProjectToYaml(project!)).toBe(FOOTBALL_YAML);
 
-    // Surgical edit preserves untouched comments, omitted max, syncTimeout, and null terminals
+    // Surgical edit preserves untouched comments, omitted max, syncTimeout, null terminals, and compact flow arrays
     const edited = addState(project!, "Match", "Overtime");
     const editedYaml = serializeProjectToYaml(edited);
     expect(editedYaml).toContain("Overtime: []");
+    expect(editedYaml).toContain("PassToMate: [Kick]");
+    expect(editedYaml).not.toContain("[ Kick ]");
     expect(editedYaml).toContain("success: null");
     expect(editedYaml).toContain("failure: null");
     expect(editedYaml).not.toContain("syncTimeout: 3000");
@@ -220,12 +223,12 @@ plans:
     master: true
     inheritBlackboard: true
     entryPoints:
-      - { task: MainTasks.Attack, state: Active }
+      - { task: MainTasks/Attack, state: Active }
     states:
       Active:
         - Shoot.pml#9007199254740993
     transitions:
-      - Active -> Active: MainConds.Ready
+      - Active -> Active: MainConds/Ready
 
   Shoot:
     id: 9007199254740993
@@ -235,14 +238,14 @@ plans:
       Aim: [Kick.beh]
       success: null
     transitions:
-      - Aim -> success: MainConds.Ready
+      - Aim -> success: MainConds/Ready
 
 roleset:
   name: MainRoles
   roles:
     Striker:
       priorities:
-        MainTasks.Attack: 0.9
+        MainTasks/Attack: 0.9
 `;
     const { project, error } = parseAlicaYaml(richYaml);
     expect(error).toBeNull();
@@ -252,7 +255,7 @@ roleset:
     ]);
     expect(checkProjectClient(project!)).toEqual([]);
 
-    // Rename Shoot -> Fire: preserves .pml#9007199254740993, comments, 64-bit IDs, inheritBlackboard!
+    // Rename Shoot -> Fire and slash-qualified repo refs: preserves .pml#9007199254740993, comments, 64-bit IDs, inheritBlackboard!
     let next = renameElementProjectWide(project!, "plan", "Shoot", "Fire");
     next = renameElementProjectWide(next, "task", "Attack", "Strike");
     next = renameElementProjectWide(next, "condition", "Ready", "Prepared");
@@ -266,8 +269,8 @@ roleset:
     expect(out).toContain('conditionString: "x > 0"');
     expect(out).toContain("Fire.pml#9007199254740993");
     expect(out).toContain("activated: true");
-    expect(out).toContain("MainTasks.Strike");
-    expect(out).toContain("MainConds.Prepared");
+    expect(out).toContain("MainTasks/Strike");
+    expect(out).toContain("MainConds/Prepared");
     expect(out).toContain("Boot.beh");
     expect(checkProjectClient(next)).toEqual([]);
   });
@@ -392,9 +395,43 @@ roleset:
         .transitions
     ).toEqual(["A -> B"]);
     expect(checkProjectClient(afterRetargetFirst)).toEqual([]);
+
+    // Editing an unrelated transition preserves comments on unchanged sync memberships!
+    const commentedSyncYaml = `
+task_repository:
+  tasks: [Play]
+condition_repository:
+  conditions:
+    C1: { expr: "true" }
+    C2: { expr: "false" }
+plans:
+  Root:
+    master: true
+    entryPoints:
+      - { task: Play, state: A }
+    states:
+      A: []
+      B: []
+      C: []
+    transitions:
+      - A -> B: C1
+      - B -> C: C2
+    synchronisations:
+      pass:
+        transitions:
+          - A -> B # pass leg
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const commentedProj = parseAlicaYaml(commentedSyncYaml).project!;
+    const afterUnrelated = updateTransition(commentedProj, "Root", "tr_1", {
+      condition: "C1",
+    });
+    expect(serializeProjectToYaml(afterUnrelated)).toContain("# pass leg");
   });
 
-  it("traces blackboard keys through plantype candidates both DOWN and UP", () => {
+  it("traces blackboard keys through compiler-valid plantype candidates without false mismatches", () => {
     const ptYaml = `
 task_repository:
   tasks: [Play]
@@ -404,8 +441,6 @@ behaviours:
       k: double
 plantypes:
   Choice:
-    blackboard:
-      k: double
     plans: [Child]
 plans:
   Root:
@@ -432,7 +467,13 @@ roleset:
     R: { priorities: { Play: 1.0 } }
 `;
     const { project } = parseAlicaYaml(ptYaml);
+    expect(checkProjectClient(project!)).toEqual([]);
+    const df = buildPlanDataFlow(project!, "Root");
+    expect(df.wires).toHaveLength(1);
+    expect(df.wires[0]!.mismatch).toBe(false);
+
     const down = traceKeyAcrossHierarchy(project!, "Root", "k");
+    expect(down.every((h) => !h.typeMismatch)).toBe(true);
     expect(
       down.some(
         (h) =>
@@ -457,6 +498,7 @@ roleset:
     ).toBe(true);
 
     const up = traceKeyAcrossHierarchy(project!, "Child", "k");
+    expect(up.every((h) => !h.typeMismatch)).toBe(true);
     expect(
       up.some(
         (h) =>
@@ -512,15 +554,19 @@ roleset:
   it("validates collisions and sync cuts and forwards blackboard keys on extractStatesToSubplan", () => {
     const { project } = parseAlicaYaml(FOOTBALL_YAML);
 
-    // Extracting GetBall from Offense rewires pass sync AND forwards goal_x/goal_y!
+    // Extracting GetBall from Offense preserves hand-placed Finish coordinates, rewires pass sync, AND forwards goal_x/goal_y!
+    const placed = moveStateNode(project!, "Offense", "Finish", {
+      x: 700,
+      y: 840,
+    });
     const extracted = extractStatesToSubplan(
-      project!,
+      placed,
       "Offense",
       ["GetBall"],
       "GetBallSub",
       "AdvanceTask"
     );
-    expect(extracted).not.toBe(project);
+    expect(extracted).not.toBe(placed);
     expect(extracted.plans["GetBallSub"]).toBeDefined();
     expect(Object.keys(extracted.plans["GetBallSub"]!.blackboard)).toEqual(
       expect.arrayContaining(["goal_x", "goal_y"])
@@ -528,7 +574,38 @@ roleset:
     expect(
       extracted.plans["Offense"]!.synchronisations["pass"]!.transitions
     ).toContain("GetBallSub -> PassToMate");
+    expect(extracted.layout["Offense"]!.states["Finish"]).toEqual({
+      x: 700,
+      y: 840,
+    });
     expect(checkProjectClient(extracted)).toEqual([]);
+
+    // Extracting multiple entry-point initial states (GetBall + GetOpen) must be rejected!
+    const multiEntryCut = extractStatesToSubplan(
+      project!,
+      "Offense",
+      ["GetBall", "GetOpen"],
+      "Acquire",
+      "AdvanceTask"
+    );
+    expect(multiEntryCut).toBe(project);
+
+    // Renaming a state renames sidecar transition bend points too!
+    const layoutWithBend = `
+Offense:
+  states:
+    GetBall: [100, 100]
+  transitions:
+    GetBall -> PassToMate: [[150, 150]]
+`;
+    const withBend = parseAlicaYaml(FOOTBALL_YAML, layoutWithBend).project!;
+    const afterRename = renameState(withBend, "Offense", "GetBall", "Grab");
+    const nextLayoutYaml = serializeLayoutYaml(
+      afterRename.layout,
+      layoutWithBend
+    );
+    expect(nextLayoutYaml).toContain("Grab -> PassToMate");
+    expect(nextLayoutYaml).not.toContain("GetBall -> PassToMate");
 
     // Collision with an unselected parent state ('GetOpen') must be rejected!
     const collision = extractStatesToSubplan(

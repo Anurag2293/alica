@@ -210,4 +210,71 @@ roleset:
     );
     expect(syncTexts).toHaveLength(1);
   });
+
+  it("reloads both yaml and layoutYaml atomically without reverting to the previous module", () => {
+    const oldYaml = `
+task_repository:
+  tasks: [Play]
+plans:
+  OldPlan:
+    master: true
+    entryPoints:
+      - { task: Play, state: OldState }
+    states:
+      OldState: []
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const newYaml = `
+task_repository:
+  tasks: [Play]
+plans:
+  NewPlan:
+    master: true
+    entryPoints:
+      - { task: Play, state: NewState }
+    states:
+      NewState: []
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const oldLayout = "OldPlan:\n  states:\n    OldState: [280, 100]\n";
+    const newLayout = "NewPlan:\n  states:\n    NewState: [420, 220]\n";
+    const onChange = vi.fn();
+
+    const { rerender } = render(
+      <PlanDesigner
+        yaml={oldYaml}
+        layoutYaml={oldLayout}
+        onChangeYaml={onChange}
+      />
+    );
+    expect(
+      screen.getByRole("img", { name: "Plan canvas for OldPlan" })
+    ).toBeTruthy();
+
+    // Reload both yaml and layoutYaml in the same render
+    rerender(
+      <PlanDesigner
+        yaml={newYaml}
+        layoutYaml={newLayout}
+        onChangeYaml={onChange}
+      />
+    );
+    expect(
+      screen.getByRole("img", { name: "Plan canvas for NewPlan" })
+    ).toBeTruthy();
+
+    // Subsequent visual edit must emit NewPlan, never reverting to OldPlan
+    fireEvent.change(screen.getByPlaceholderText("State name"), {
+      target: { value: "AddedState" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    const emitted = onChange.mock.calls.at(-1)?.[0] as string;
+    expect(emitted).toContain("NewPlan");
+    expect(emitted).toContain("AddedState");
+    expect(emitted).not.toContain("OldPlan");
+  });
 });

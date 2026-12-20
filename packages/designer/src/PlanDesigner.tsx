@@ -102,39 +102,62 @@ export function PlanDesigner({
   projectRef.current = project;
   const dragStartRef = useRef<HistoryEntry | null>(null);
 
-  // Sync only when external `yaml` prop changes to a value different from our current text.
+  // Sync external `yaml` and/or `layoutYaml` prop updates atomically in one effect
+  // so reloading both props in the same render never restores the previous source.
   useEffect(() => {
-    if (yaml === lastPropYamlRef.current) return;
+    const propYamlChanged = yaml !== lastPropYamlRef.current;
+    const propLayoutChanged = layoutYaml !== lastPropLayoutRef.current;
     lastPropYamlRef.current = yaml;
-    if (yaml === rawYamlRef.current) return;
-    const currentLayoutText = rawLayoutYamlRef.current;
-    const parsed = parseAlicaYaml(yaml, currentLayoutText || undefined);
-    setRawYaml(yaml);
-    setParseError(parsed.error);
-    if (parsed.project) {
-      if (!currentLayoutText && projectRef.current) {
-        parsed.project.layout = projectRef.current.layout;
-      }
-      setProject(parsed.project);
-      setUndoStack([]);
-      setRedoStack([]);
-    }
-  }, [yaml]);
-
-  // Sync external `layoutYaml` prop updates when provided.
-  useEffect(() => {
-    if (layoutYaml === lastPropLayoutRef.current) return;
     lastPropLayoutRef.current = layoutYaml;
-    const nextText = layoutYaml ?? "";
-    if (nextText === rawLayoutYamlRef.current) return;
-    setRawLayoutYaml(nextText);
-    const parsed = parseLayoutYaml(nextText);
-    if (parsed.layout && projectRef.current) {
-      setProject({ ...projectRef.current, layout: parsed.layout });
-      setUndoStack([]);
-      setRedoStack([]);
+
+    const nextYamlDiffers = propYamlChanged && yaml !== rawYamlRef.current;
+    const nextLayoutText = layoutYaml ?? "";
+    const nextLayoutDiffers =
+      propLayoutChanged && nextLayoutText !== rawLayoutYamlRef.current;
+
+    if (!nextYamlDiffers && !nextLayoutDiffers) return;
+
+    if (nextYamlDiffers) {
+      const effectiveLayoutText = nextLayoutDiffers
+        ? nextLayoutText
+        : rawLayoutYamlRef.current;
+      const parsed = parseAlicaYaml(yaml, effectiveLayoutText || undefined);
+      setRawYaml(yaml);
+      rawYamlRef.current = yaml;
+      if (nextLayoutDiffers) {
+        setRawLayoutYaml(nextLayoutText);
+        rawLayoutYamlRef.current = nextLayoutText;
+      }
+      setParseError(parsed.error);
+      if (parsed.project) {
+        const nextProj = parsed.project;
+        setProject((prev) => {
+          if (!effectiveLayoutText && !nextLayoutDiffers && prev) {
+            nextProj.layout = prev.layout;
+          }
+          projectRef.current = nextProj;
+          return nextProj;
+        });
+        setUndoStack([]);
+        setRedoStack([]);
+      }
+    } else if (nextLayoutDiffers) {
+      setRawLayoutYaml(nextLayoutText);
+      rawLayoutYamlRef.current = nextLayoutText;
+      const parsed = parseLayoutYaml(nextLayoutText);
+      if (parsed.layout) {
+        const nextLayout = parsed.layout;
+        setProject((prev) => {
+          if (!prev) return prev;
+          const updated = { ...prev, layout: nextLayout };
+          projectRef.current = updated;
+          return updated;
+        });
+        setUndoStack([]);
+        setRedoStack([]);
+      }
     }
-  }, [layoutYaml]);
+  }, [yaml, layoutYaml]);
 
   const [tab, setTab] = useState<DesignerTab>("canvas");
   const [breadcrumb, setBreadcrumb] = useState<string[]>([]);
