@@ -117,6 +117,10 @@ export function PlanDesigner({
 
     if (!nextYamlDiffers && !nextLayoutDiffers) return;
 
+    // Cancel any in-flight drag snapshot so releasing the pointer after an external
+    // reload can never push the previous module onto the undo stack.
+    dragStartRef.current = null;
+
     if (nextYamlDiffers) {
       const effectiveLayoutText = nextLayoutDiffers
         ? nextLayoutText

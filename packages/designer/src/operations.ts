@@ -22,7 +22,6 @@ import {
   TERMINAL_KEY_RE,
   type TerminalKind,
   type TransitionDef,
-  YAML_STRINGIFY_OPTIONS,
   dict,
   dupKeys,
   ensureYamlMap,
@@ -46,6 +45,7 @@ import {
   yamlMapHas,
   yamlMapRenameKey,
   yamlMapSet,
+  yamlStringifyOptionsFor,
 } from "./model.js";
 
 function cloneLayout(
@@ -111,7 +111,7 @@ function mutateYamlProject(
   const res = mutate(doc, root);
   if (res === false) return project;
 
-  const nextYaml = doc.toString(YAML_STRINGIFY_OPTIONS);
+  const nextYaml = doc.toString(yamlStringifyOptionsFor(project.sourceYaml));
   const parsed = parseAlicaYaml(nextYaml);
   if (!parsed.project) return project;
 
@@ -445,7 +445,12 @@ export function autoArrangePlan(
   const plan = ownGet(project.plans, planName);
   if (!plan) return project;
   return withUpdatedLayout(project, (layout) => {
-    ownSet(layout, planName, computeAutoLayout(plan));
+    const prevTransitions = ownGet(layout, planName)?.transitions;
+    const arranged = computeAutoLayout(plan);
+    if (prevTransitions) {
+      arranged.transitions = prevTransitions;
+    }
+    ownSet(layout, planName, arranged);
   });
 }
 
@@ -1175,7 +1180,17 @@ export function updateRolePriority(
     const roleNode = yamlMapGet(rolesNode, roleName);
     if (!isMap(roleNode)) return false;
     const priosMap = ensureYamlMap(doc, roleNode, "priorities");
-    yamlMapSet(doc, priosMap, taskName, clamped);
+    let targetKey = taskName;
+    for (const [existingKey] of yamlMapEntries(priosMap)) {
+      if (
+        existingKey === taskName ||
+        resolveTaskName(project, existingKey) === taskName
+      ) {
+        targetKey = existingKey;
+        break;
+      }
+    }
+    yamlMapSet(doc, priosMap, targetKey, clamped);
     return true;
   });
 }
@@ -1608,12 +1623,24 @@ export function extractStatesToSubplan(
     return project;
   }
 
-  // Reject cuts that contain multiple parent entry-point initial states, because
-  // redirecting them to one wrapper state puts two entry points on one state.
+  // Reject cuts with multiple distinct entry routes (either >1 parent entry-point
+  // initial states OR >1 distinct target states entered from outside the cut by
+  // entry points and/or incoming boundary transitions).
   const selectedEntryPoints = parent.entryPoints.filter((ep) =>
     selected.has(ep.state)
   );
   if (selectedEntryPoints.length > 1) {
+    return project;
+  }
+  const entryTargets = new Set<string>(
+    selectedEntryPoints.map((ep) => ep.state)
+  );
+  for (const tr of parent.transitions) {
+    if (!selected.has(tr.from) && selected.has(tr.to)) {
+      entryTargets.add(tr.to);
+    }
+  }
+  if (entryTargets.size > 1) {
     return project;
   }
 

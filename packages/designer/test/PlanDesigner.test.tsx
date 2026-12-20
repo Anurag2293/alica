@@ -277,4 +277,35 @@ roleset:
     expect(emitted).toContain("AddedState");
     expect(emitted).not.toContain("OldPlan");
   });
+
+  it("displays and updates slash-qualified role priorities in place in the Roles tab", () => {
+    const yaml = `
+task_repository:
+  name: TeamTasks
+  tasks: [Attack]
+plans:
+  Match:
+    master: true
+    entryPoints:
+      - { task: TeamTasks/Attack, state: Play }
+    states:
+      Play: []
+roleset:
+  roles:
+    Striker:
+      priorities:
+        TeamTasks/Attack: 0.9
+`;
+    const onChange = vi.fn();
+    render(<PlanDesigner yaml={yaml} onChangeYaml={onChange} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Roles" }));
+    const input = screen.getByLabelText(
+      "Striker priority for Attack"
+    ) as HTMLInputElement;
+    expect(input.value).toBe("0.9");
+    fireEvent.change(input, { target: { value: "0.6" } });
+    const emitted = onChange.mock.calls.at(-1)?.[0] as string;
+    expect(emitted).toContain("TeamTasks/Attack: 0.6");
+    expect(emitted).not.toMatch(/^\s+Attack:/m);
+  });
 });

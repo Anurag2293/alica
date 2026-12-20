@@ -4,7 +4,6 @@ export {
   DEFAULT_SYNC_TIMEOUT,
   DEFAULT_TALK_TIMEOUT,
   TERMINAL_KEY_RE,
-  YAML_STRINGIFY_OPTIONS,
   type AlicaProject,
   type BehaviourDef,
   type BlackboardAccess,
@@ -46,6 +45,7 @@ export {
   serializeLayoutYaml,
   serializeProjectToYaml,
   transitionLabel,
+  yamlStringifyOptionsFor,
 } from "./model.js";
 
 export {

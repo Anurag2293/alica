@@ -17,11 +17,33 @@ export const DEFAULT_SYNC_TIMEOUT = 10000;
 export const DEFAULT_TALK_TIMEOUT = 30;
 export const DEFAULT_BEHAVIOUR_FREQUENCY = 30;
 
-export const YAML_STRINGIFY_OPTIONS = {
-  lineWidth: 120,
-  indentSeq: false,
-  flowCollectionPadding: false,
-} as const;
+function detectIndentSeq(yamlText: string): boolean {
+  const lines = yamlText.split(/\r?\n/);
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    const line = lines[i]!;
+    const keyMatch = /^([ ]*)[^#\s\-][^:\n]*:\s*(?:#.*)?$/.exec(line);
+    if (!keyMatch) continue;
+    const keyIndent = keyMatch[1]!.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j]!;
+      if (/^\s*(?:#.*)?$/.test(next)) continue;
+      const seqMatch = /^([ ]*)-(?:\s|$)/.exec(next);
+      if (seqMatch) {
+        return seqMatch[1]!.length > keyIndent;
+      }
+      break;
+    }
+  }
+  return false;
+}
+
+export function yamlStringifyOptionsFor(sourceYaml: string) {
+  return {
+    lineWidth: 120,
+    indentSeq: detectIndentSeq(sourceYaml),
+    flowCollectionPadding: false,
+  } as const;
+}
 
 export const TERMINAL_KEY_RE = /^(success|failure)(?:\.([2-9]|[1-9][0-9]+))?$/;
 
@@ -1152,15 +1174,21 @@ export function serializeLayoutYaml(
           }
         }
         for (const [trKey, pts] of Object.entries(planLayout.transitions)) {
+          const existingNode = yamlMapGet(trMap, trKey);
+          const existingPts = parsePointList(existingNode);
+          const samePts =
+            existingPts !== null &&
+            existingPts.length === pts.length &&
+            existingPts.every(
+              (p, idx) => p.x === pts[idx]!.x && p.y === pts[idx]!.y
+            );
+          if (samePts) continue;
           const outer = new YAMLSeq();
           outer.flow = true;
           outer.items = pts.map((pt) => {
             const pairSeq = new YAMLSeq();
             pairSeq.flow = true;
-            pairSeq.items = [
-              new Scalar(Math.round(pt.x)),
-              new Scalar(Math.round(pt.y)),
-            ];
+            pairSeq.items = [new Scalar(pt.x), new Scalar(pt.y)];
             return pairSeq;
           });
           yamlMapSet(doc, trMap, trKey, outer);
@@ -1168,7 +1196,7 @@ export function serializeLayoutYaml(
       }
     }
   }
-  return doc.toString(YAML_STRINGIFY_OPTIONS);
+  return doc.toString(yamlStringifyOptionsFor(existingLayoutYaml ?? ""));
 }
 
 // ---------------------------------------------------------------------------
@@ -1612,7 +1640,7 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
             }
             if (
               parentDef &&
-              childDef.type !== "std::any" &&
+              parentDef.type !== "std::any" &&
               parentDef.type !== childDef.type
             ) {
               findings.push({

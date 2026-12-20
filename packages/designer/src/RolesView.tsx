@@ -67,11 +67,22 @@ export function RolesView({
                   <strong>{role.name}</strong>
                 </td>
                 {tasks.map((task) => {
-                  const val = ownGet(role.priorities, task) ?? 0;
+                  let val = ownGet(role.priorities, task);
+                  if (val === undefined) {
+                    for (const [prioKey, prioVal] of Object.entries(
+                      role.priorities
+                    )) {
+                      if (resolveTaskName(project, prioKey) === task) {
+                        val = prioVal;
+                        break;
+                      }
+                    }
+                  }
+                  const displayVal = val ?? 0;
                   return (
                     <td key={task}>
                       {readOnly ? (
-                        <span className="ad-mono">{val.toFixed(2)}</span>
+                        <span className="ad-mono">{displayVal.toFixed(2)}</span>
                       ) : (
                         <input
                           type="number"
@@ -79,7 +90,7 @@ export function RolesView({
                           min={0}
                           max={1}
                           step={0.05}
-                          value={val}
+                          value={displayVal}
                           aria-label={`${role.name} priority for ${task}`}
                           onChange={(e) => {
                             const next = Number(e.target.value);

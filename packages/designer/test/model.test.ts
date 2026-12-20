@@ -8,6 +8,7 @@ import {
   addChildToState,
   addState,
   addTransition,
+  autoArrangePlan,
   buildHierarchy,
   buildPlanDataFlow,
   buildUsageIndex,
@@ -25,6 +26,7 @@ import {
   serializeProjectToYaml,
   setChildInMapping,
   traceKeyAcrossHierarchy,
+  updateRolePriority,
   updateTransition,
 } from "../src/index";
 
@@ -273,6 +275,59 @@ roleset:
     expect(out).toContain("MainConds/Prepared");
     expect(out).toContain("Boot.beh");
     expect(checkProjectClient(next)).toEqual([]);
+
+    // Updating priority for a slash-qualified task edits the existing key in place (no duplicate bare key)
+    const updatedPrio = updateRolePriority(next, "Striker", "Strike", 0.5);
+    const prioYaml = serializeProjectToYaml(updatedPrio);
+    expect(prioYaml).toContain("MainTasks/Strike: 0.5");
+    expect(prioYaml).not.toMatch(/^\s+Strike:/m);
+  });
+
+  it("applies std::any compatibility on the target end for both in and out mappings", () => {
+    const anyYaml = `
+task_repository:
+  tasks: [Play]
+plantypes:
+  Choice:
+    plans: [Child]
+plans:
+  Root:
+    master: true
+    blackboard:
+      any_parent: std::any
+      int_parent: int64
+    entryPoints:
+      - { task: Play, state: S1 }
+    states:
+      S1:
+        - Choice:
+            out:
+              any_parent: int_child
+              int_parent: any_child
+  Child:
+    blackboard:
+      int_child: int64
+      any_child: std::any
+    entryPoints:
+      - { task: Play, state: S2 }
+    states:
+      S2: []
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const { project } = parseAlicaYaml(anyYaml);
+    const findings = checkProjectClient(project!);
+    // Child.int_child -> Root.any_parent is VALID; Child.any_child -> Root.int_parent is INVALID!
+    expect(findings.filter((f) => f.code === "key-type-mismatch")).toHaveLength(
+      1
+    );
+    expect(findings[0]!.message).toContain("any_child");
+    const df = buildPlanDataFlow(project!, "Root");
+    const goodWire = df.wires.find((w) => w.parentKey === "any_parent")!;
+    const badWire = df.wires.find((w) => w.parentKey === "int_parent")!;
+    expect(goodWire.mismatch).toBe(false);
+    expect(badWire.mismatch).toBe(true);
   });
 
   it("handles __proto__, constructor, and toString keys safely everywhere", () => {
@@ -580,31 +635,52 @@ roleset:
     });
     expect(checkProjectClient(extracted)).toEqual([]);
 
-    // Extracting multiple entry-point initial states (GetBall + GetOpen) must be rejected!
-    const multiEntryCut = extractStatesToSubplan(
-      project!,
-      "Offense",
-      ["GetBall", "GetOpen"],
-      "Acquire",
-      "AdvanceTask"
-    );
-    expect(multiEntryCut).toBe(project);
+    // Extracting multiple entry-point initial states (GetBall + GetOpen) OR multiple
+    // distinct entry routes (PassToMate + Receiving, GetBall + Receiving) must be rejected!
+    expect(
+      extractStatesToSubplan(
+        project!,
+        "Offense",
+        ["GetBall", "GetOpen"],
+        "Acquire",
+        "AdvanceTask"
+      )
+    ).toBe(project);
+    expect(
+      extractStatesToSubplan(
+        project!,
+        "Offense",
+        ["PassToMate", "Receiving"],
+        "MidCut",
+        "AdvanceTask"
+      )
+    ).toBe(project);
+    expect(
+      extractStatesToSubplan(
+        project!,
+        "Offense",
+        ["GetBall", "Receiving"],
+        "SplitCut",
+        "AdvanceTask"
+      )
+    ).toBe(project);
 
-    // Renaming a state renames sidecar transition bend points too!
+    // Renaming a state renames sidecar transition bend points (preserving fractional coords & after Auto-arrange)!
     const layoutWithBend = `
 Offense:
   states:
     GetBall: [100, 100]
   transitions:
-    GetBall -> PassToMate: [[150, 150]]
+    GetBall -> PassToMate: [[150.5, 150.25]]
 `;
     const withBend = parseAlicaYaml(FOOTBALL_YAML, layoutWithBend).project!;
-    const afterRename = renameState(withBend, "Offense", "GetBall", "Grab");
+    const afterArrange = autoArrangePlan(withBend, "Offense");
+    const afterRename = renameState(afterArrange, "Offense", "GetBall", "Grab");
     const nextLayoutYaml = serializeLayoutYaml(
       afterRename.layout,
       layoutWithBend
     );
-    expect(nextLayoutYaml).toContain("Grab -> PassToMate");
+    expect(nextLayoutYaml).toContain("Grab -> PassToMate: [[150.5, 150.25]]");
     expect(nextLayoutYaml).not.toContain("GetBall -> PassToMate");
 
     // Collision with an unselected parent state ('GetOpen') must be rejected!

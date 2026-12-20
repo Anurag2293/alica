@@ -104,7 +104,7 @@ function childHasMappingError(
       const targetDef = ownGet(childBb, childKey);
       if (
         !targetDef ||
-        (targetDef.type !== "std::any" && parentDef.type !== targetDef.type)
+        (parentDef.type !== "std::any" && parentDef.type !== targetDef.type)
       ) {
         return true;
       }
