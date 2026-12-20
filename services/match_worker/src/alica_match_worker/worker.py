@@ -216,6 +216,10 @@ def validate_match_job(
     if isinstance(record_every, bool) or not isinstance(record_every, int) or record_every < 1:
         raise MatchJobValidationError("recordEvery must be a positive integer")
 
+    record_agent_states = job.get("recordAgentStates", False)
+    if not isinstance(record_agent_states, bool):
+        raise MatchJobValidationError("recordAgentStates must be a boolean")
+
     engine = job.get("engine", {})
     if not isinstance(engine, dict):
         raise MatchJobValidationError("engine must be an object")
@@ -296,6 +300,7 @@ def validate_match_job(
         "dt": dt,
         "duration": duration,
         "recordEvery": record_every,
+        "recordAgentStates": record_agent_states,
         "engine": engine,
         "teams": teams,
     }
@@ -564,6 +569,8 @@ def execute_match_locally(
         "recordEvery": validated["recordEvery"],
         "teams": yaml_teams,
     }
+    if validated["recordAgentStates"]:
+        match_doc["recordAgentStates"] = True
     if validated["engine"]:
         match_doc["engine"] = validated["engine"]
 
