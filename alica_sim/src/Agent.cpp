@@ -21,7 +21,7 @@ Agent::Agent(const AgentSpec& spec, const TeamConfig& team, const std::string& c
     _context->setClock<SimClock>(time);
     _context->setTimerFactory<SimTimerFactory>(scheduler, owner, _name);
     _context->setEngineTimerFactory<SimTimerFactory>(scheduler, owner, _name);
-    _context->setCommunicator<SimCommunication>(bus, _name);
+    _context->setCommunicator<SimCommunication>(bus, _name, spec.id, &time);
     LockedBlackboardRW(*_context->getGlobalBlackboardShared()).set("io", std::move(io));
 }
 

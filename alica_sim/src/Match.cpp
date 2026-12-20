@@ -155,10 +155,16 @@ void Match::start()
 
     _world->configure(_config.worldParams, _config.seed);
 
+    auto* deliveryWorld = dynamic_cast<MessageDeliveryWorld*>(_world.get());
     int owner = 0;
     for (size_t teamIndex = 0; teamIndex < _config.teams.size(); ++teamIndex) {
         const TeamConfig& team = _config.teams[teamIndex];
         _buses.push_back(std::make_unique<MessageBus>());
+        if (deliveryWorld) {
+            const uint64_t busSeed = _config.seed ^ (static_cast<uint64_t>(teamIndex + 1) * 0x517cc1b727220a95ULL);
+            _buses.back()->configure(deliveryWorld->messageBusRules(), busSeed,
+                    [deliveryWorld](int64_t agentId, AgentPosition& out) { return deliveryWorld->agentPosition(agentId, out); });
+        }
         _factories.push_back(_makeTeamFactory(team));
         for (size_t playerIndex = 0; playerIndex < team.players.size(); ++playerIndex) {
             const PlayerConfig& player = team.players[playerIndex];
@@ -197,7 +203,7 @@ void Match::tick()
         const AlicaTime t = _config.dt * _tick;
         _time.set(t);
         for (auto& bus : _buses) {
-            bus->deliver();
+            bus->deliver(t);
         }
         if (!_stopRequested) {
             _world->sense(t);
@@ -323,6 +329,17 @@ void Match::writeHeader()
     w.key("world").beginObject();
     w.field("name", _world->name());
     w.field("rulesVersion", _world->rulesVersion());
+    if (auto* deliveryWorld = dynamic_cast<MessageDeliveryWorld*>(_world.get())) {
+        const MessageBusRules rules = deliveryWorld->messageBusRules();
+        if (!rules.isDefault()) {
+            w.key("messageBus").beginObject();
+            w.key("latency").number(formatSeconds(rules.latency));
+            w.key("jitter").number(formatSeconds(rules.jitter));
+            w.field("dropProbability", rules.dropProbability);
+            w.field("maxRange", rules.maxRange);
+            w.endObject();
+        }
+    }
     _world->writeHeader(w);
     w.endObject();
     w.endObject();
