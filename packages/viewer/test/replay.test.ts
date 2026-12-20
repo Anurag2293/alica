@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ReplayBuilder, ReplayParseError, parseReplay } from "../src/replay.js";
+import {
+  ReplayBuilder,
+  ReplayParseError,
+  extractLiveAgentHighlights,
+  parseReplay,
+} from "../src/replay.js";
 
 const HEADER = JSON.stringify({
   format: "alica-sim-replay",
@@ -66,6 +71,51 @@ describe("parseReplay", () => {
       result: { score: { Blue: 1, Red: 0 }, winner: "Blue" },
       ticks: 6,
     });
+  });
+
+  it("parses optional per-frame agentStates and extracts live plan highlights", () => {
+    const frameWithAgents = JSON.stringify({
+      t: 0,
+      tick: 0,
+      agentStates: {
+        blue1: {
+          role: "Striker",
+          active: [
+            { plan: "Match", state: "Play", task: "Attack" },
+            { plan: "Offense", state: "GetBall", task: "Attack" },
+            { plan: "Dribble", behaviour: true },
+          ],
+        },
+      },
+    });
+    const replay = parseReplay([HEADER, frameWithAgents, RESULT].join("\n"));
+    const highlights = extractLiveAgentHighlights(
+      replay.frames[0],
+      replay.header,
+      { Blue: "#2563eb" }
+    );
+    expect(highlights).toEqual([
+      {
+        agentId: "1",
+        agentName: "blue1",
+        teamName: "Blue",
+        role: "Striker",
+        colour: "#2563eb",
+        planName: "Match",
+        stateName: "Play",
+        taskName: "Attack",
+      },
+      {
+        agentId: "1",
+        agentName: "blue1",
+        teamName: "Blue",
+        role: "Striker",
+        colour: "#2563eb",
+        planName: "Offense",
+        stateName: "GetBall",
+        taskName: "Attack",
+      },
+    ]);
   });
 
   it("supports UTF-8 BOM, CRLF line endings, and custom world parsers", () => {

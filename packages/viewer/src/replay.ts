@@ -65,9 +65,33 @@ export interface ReplayHeader<TWorldHeader = Record<string, unknown>> {
   world: ReplayWorldHeader<TWorldHeader>;
 }
 
+export interface ReplayAgentActiveNode {
+  plan: string;
+  state?: string;
+  task?: string;
+  behaviour?: boolean;
+}
+
+export interface ReplayAgentPlanSnapshot {
+  role: string;
+  active: ReplayAgentActiveNode[];
+}
+
+export interface LiveAgentHighlight {
+  agentId: string;
+  agentName: string;
+  teamName?: string;
+  role?: string;
+  colour?: string;
+  planName: string;
+  stateName?: string;
+  taskName?: string;
+}
+
 export type ReplayFrame<TWorldFrame = Record<string, unknown>> = {
   t: number;
   tick: number;
+  agentStates?: Record<string, ReplayAgentPlanSnapshot>;
 } & TWorldFrame;
 
 export interface ReplayResultLine<TWorldResult = Record<string, unknown>> {
@@ -665,6 +689,42 @@ export class ReplayBuilder<
       }
     }
 
+    let agentStates: Record<string, ReplayAgentPlanSnapshot> | undefined;
+    if (hasOwn(parsed, "agentStates") && isRecord(parsed.agentStates)) {
+      agentStates = Object.create(null) as Record<
+        string,
+        ReplayAgentPlanSnapshot
+      >;
+      for (const [agentName, rawSnap] of Object.entries(parsed.agentStates)) {
+        if (!isRecord(rawSnap)) continue;
+        const role = typeof rawSnap.role === "string" ? rawSnap.role : "";
+        const active: ReplayAgentActiveNode[] = [];
+        if (Array.isArray(rawSnap.active)) {
+          for (const rawNode of rawSnap.active) {
+            if (!isRecord(rawNode) || typeof rawNode.plan !== "string") {
+              continue;
+            }
+            active.push({
+              plan: rawNode.plan,
+              ...(typeof rawNode.state === "string"
+                ? { state: rawNode.state }
+                : {}),
+              ...(typeof rawNode.task === "string"
+                ? { task: rawNode.task }
+                : {}),
+              ...(rawNode.behaviour === true ? { behaviour: true } : {}),
+            });
+          }
+        }
+        Object.defineProperty(agentStates, agentName, {
+          value: { role, active },
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+
     let worldFrame: TWorldFrame;
     try {
       worldFrame = this.options.parseWorldFrame
@@ -674,7 +734,12 @@ export class ReplayBuilder<
       throw wrapWorldParserError(err, lineNo);
     }
 
-    this.frames.push({ ...worldFrame, t, tick });
+    this.frames.push({
+      ...worldFrame,
+      t,
+      tick,
+      ...(agentStates ? { agentStates } : {}),
+    });
   }
 
   snapshot(): Replay<TWorldHeader, TWorldFrame, TWorldResult> | null {
@@ -780,4 +845,55 @@ export function parseReplay<
   const builder = new ReplayBuilder(options);
   builder.pushChunk(text);
   return builder.finish();
+}
+
+/**
+ * Extracts active plan/state/task highlights from a recorded replay frame so
+ * `@alica/designer`'s `<PlanDesigner liveAgents={...} />` can render each
+ * agent's active state directly on the plan graph.
+ */
+export function extractLiveAgentHighlights<
+  TWorldHeader = Record<string, unknown>,
+  TWorldFrame = Record<string, unknown>
+>(
+  frame: ReplayFrame<TWorldFrame> | null | undefined,
+  header?: ReplayHeader<TWorldHeader>,
+  teamColours?: Record<string, string>
+): LiveAgentHighlight[] {
+  if (!frame?.agentStates) return [];
+  const metaByName = new Map<
+    string,
+    { id: string; teamName: string; colour?: string }
+  >();
+  if (header) {
+    for (const team of header.match.teams) {
+      const colour =
+        teamColours &&
+        Object.prototype.hasOwnProperty.call(teamColours, team.name)
+          ? teamColours[team.name]
+          : undefined;
+      for (const p of team.players) {
+        metaByName.set(p.name, { id: p.id, teamName: team.name, colour });
+      }
+    }
+  }
+
+  const out: LiveAgentHighlight[] = [];
+  for (const [agentName, snap] of Object.entries(frame.agentStates)) {
+    const meta = metaByName.get(agentName);
+    for (const node of snap.active) {
+      if (node.behaviour) continue;
+      out.push({
+        agentId: meta?.id ?? agentName,
+        agentName,
+        ...(meta?.teamName ? { teamName: meta.teamName } : {}),
+        ...(snap.role ? { role: snap.role } : {}),
+        ...(meta?.colour ? { colour: meta.colour } : {}),
+        planName: node.plan,
+        ...(node.state ? { stateName: node.state } : {}),
+        ...(node.task ? { taskName: node.task } : {}),
+      });
+    }
+  }
+  return out;
 }
