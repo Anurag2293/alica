@@ -72,10 +72,20 @@ function cloneLayout(
         );
       }
     }
+    let transitionKeyRenames: Record<string, string> | undefined;
+    if (planLayout.transitionKeyRenames) {
+      transitionKeyRenames = dict<string>();
+      for (const [oldK, newK] of Object.entries(
+        planLayout.transitionKeyRenames
+      )) {
+        ownSet(transitionKeyRenames, oldK, newK);
+      }
+    }
     ownSet(out, planName, {
       entryPoints,
       states,
       ...(transitions ? { transitions } : {}),
+      ...(transitionKeyRenames ? { transitionKeyRenames } : {}),
     });
   }
   return out;
@@ -228,13 +238,31 @@ function remapLayoutTransitionBendPoints(
 ): void {
   if (!planLayout?.transitions) return;
   const nextTrs = dict<Point2D[]>();
+  const renames = planLayout.transitionKeyRenames
+    ? { ...planLayout.transitionKeyRenames }
+    : dict<string>();
+  for (const [origKey, prevMapped] of Object.entries(renames)) {
+    const chained = oldToNew.get(prevMapped);
+    if (chained !== undefined) {
+      ownSet(renames, origKey, chained);
+    }
+  }
   for (const [oldKey, pts] of Object.entries(planLayout.transitions)) {
     const mappedKey = oldToNew.get(oldKey);
     if (mappedKey !== undefined) {
       ownSet(nextTrs, mappedKey, pts);
+      if (mappedKey !== oldKey) {
+        const alreadyChained = Object.values(renames).includes(mappedKey);
+        if (!alreadyChained) {
+          ownSet(renames, oldKey, mappedKey);
+        }
+      }
     }
   }
   planLayout.transitions = nextTrs;
+  if (Object.keys(renames).length > 0) {
+    planLayout.transitionKeyRenames = renames;
+  }
 }
 
 function rewritePlanSyncLabels(
@@ -1180,15 +1208,23 @@ export function updateRolePriority(
     const roleNode = yamlMapGet(rolesNode, roleName);
     if (!isMap(roleNode)) return false;
     const priosMap = ensureYamlMap(doc, roleNode, "priorities");
-    let targetKey = taskName;
+    // Match alicaplan's last-entry-wins rule: update the final matching key and
+    // collapse any earlier shadowed duplicates for the same task.
+    const matchingKeys: string[] = [];
     for (const [existingKey] of yamlMapEntries(priosMap)) {
       if (
         existingKey === taskName ||
         resolveTaskName(project, existingKey) === taskName
       ) {
-        targetKey = existingKey;
-        break;
+        matchingKeys.push(existingKey);
       }
+    }
+    const targetKey =
+      matchingKeys.length > 0
+        ? matchingKeys[matchingKeys.length - 1]!
+        : taskName;
+    for (let i = 0; i < matchingKeys.length - 1; i++) {
+      yamlMapDelete(priosMap, matchingKeys[i]!);
     }
     yamlMapSet(doc, priosMap, targetKey, clamped);
     return true;
@@ -1652,6 +1688,26 @@ export function extractStatesToSubplan(
     if (fromIn && toIn) trClass.set(tr.id, "internal");
     else if (fromIn !== toIn) trClass.set(tr.id, "boundary");
     else trClass.set(tr.id, "external");
+
+    // Reject outgoing boundary transitions whose guard depends on a moved state's
+    // direct child outcome (any_child_success / any_child_failure): re-sourcing
+    // them onto a subplan wrapper without terminal states would silently prevent
+    // those exits from ever firing.
+    if (fromIn && !toIn) {
+      const condDef = tr.condition
+        ? resolveCondition(project, tr.condition)
+        : undefined;
+      const exprText = tr.expr ?? condDef?.expr ?? "";
+      const bareCondName = tr.condition
+        ? tr.condition.slice(tr.condition.lastIndexOf("/") + 1)
+        : "";
+      if (
+        /\bany_child_(success|failure)\s*\(/.test(exprText) ||
+        /^AnyChild(Success|Failure)$/.test(bareCondName)
+      ) {
+        return project;
+      }
+    }
   }
 
   const internalSyncNames = new Set<string>();

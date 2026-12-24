@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -49,6 +50,7 @@ export interface PlanCanvasProps {
   onMoveEntryPoint: (epKey: string, pos: Point2D) => void;
   onDragStart?: () => void;
   onDragEnd?: () => void;
+  resetInteractionKey?: number;
 }
 
 const STATE_RADIUS = 20;
@@ -127,6 +129,7 @@ export function PlanCanvas({
   onMoveEntryPoint,
   onDragStart,
   onDragEnd,
+  resetInteractionKey,
 }: PlanCanvasProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const isDraggingRef = useRef(false);
@@ -136,6 +139,11 @@ export function PlanCanvas({
     offsetX: number;
     offsetY: number;
   } | null>(null);
+
+  useEffect(() => {
+    isDraggingRef.current = false;
+    setDragState(null);
+  }, [resetInteractionKey]);
 
   const layout = useMemo(() => {
     const computed = computeAutoLayout(plan);

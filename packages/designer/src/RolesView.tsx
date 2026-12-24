@@ -67,15 +67,17 @@ export function RolesView({
                   <strong>{role.name}</strong>
                 </td>
                 {tasks.map((task) => {
-                  let val = ownGet(role.priorities, task);
-                  if (val === undefined) {
-                    for (const [prioKey, prioVal] of Object.entries(
-                      role.priorities
-                    )) {
-                      if (resolveTaskName(project, prioKey) === task) {
-                        val = prioVal;
-                        break;
-                      }
+                  // Match alicaplan semantics: when both qualified and bare keys
+                  // resolve to the same task, the last entry in priorities wins.
+                  let val: number | undefined;
+                  for (const [prioKey, prioVal] of Object.entries(
+                    role.priorities
+                  )) {
+                    if (
+                      prioKey === task ||
+                      resolveTaskName(project, prioKey) === task
+                    ) {
+                      val = prioVal;
                     }
                   }
                   const displayVal = val ?? 0;

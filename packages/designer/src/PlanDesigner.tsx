@@ -91,6 +91,7 @@ export function PlanDesigner({
   const [rawLayoutYaml, setRawLayoutYaml] = useState<string>(initialLayoutText);
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
+  const [reloadToken, setReloadToken] = useState(0);
 
   const lastPropYamlRef = useRef<string>(yaml);
   const lastPropLayoutRef = useRef<string | undefined>(layoutYaml);
@@ -117,9 +118,11 @@ export function PlanDesigner({
 
     if (!nextYamlDiffers && !nextLayoutDiffers) return;
 
-    // Cancel any in-flight drag snapshot so releasing the pointer after an external
-    // reload can never push the previous module onto the undo stack.
+    // Cancel any in-flight drag snapshot and active canvas gesture so moving or
+    // releasing the pointer after an external reload can never mutate or revert
+    // the newly loaded module.
     dragStartRef.current = null;
+    setReloadToken((n) => n + 1);
 
     if (nextYamlDiffers) {
       const effectiveLayoutText = nextLayoutDiffers
@@ -732,6 +735,7 @@ export function PlanDesigner({
               onOpenPlan={(name) => openPlan(name)}
               onDragStart={handleDragStart}
               onDragEnd={handleDragEnd}
+              resetInteractionKey={reloadToken}
               onMoveState={(stateName, pos) =>
                 setProject((prev) => {
                   const next = prev

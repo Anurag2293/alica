@@ -429,15 +429,14 @@ export function traceKeyAcrossHierarchy(
 
           const recordUpHop = (parentKey: string, flow: "in" | "out") => {
             const parentType = ownGet(parentPlan.blackboard, parentKey)?.type;
+            const compatible =
+              Boolean(parentType && childType) &&
+              (flow === "in"
+                ? childType === "std::any" || parentType === childType
+                : parentType === "std::any" || parentType === childType);
             if (viaPlantype !== null) {
-              const ptBb = getElementBlackboard(project, viaPlantype);
-              const ptType = ownGet(ptBb, cur.keyName)?.type ?? childType;
-              const mismatchWithParent =
-                !parentType ||
-                !childType ||
-                !(flow === "in"
-                  ? childType === "std::any" || parentType === childType
-                  : parentType === "std::any" || parentType === childType);
+              // PlanTypes carry no blackboard of their own: validate this candidate's
+              // own key directly against the parent receiver using the same std::any rule.
               hops.push({
                 direction: "up",
                 fromPlan: cur.planName,
@@ -446,12 +445,7 @@ export function traceKeyAcrossHierarchy(
                 toName: viaPlantype,
                 toKey: cur.keyName,
                 flow,
-                typeMismatch:
-                  !ptType ||
-                  !childType ||
-                  !(flow === "in"
-                    ? childType === "std::any" || ptType === childType
-                    : ptType === "std::any" || ptType === childType),
+                typeMismatch: !childType,
                 depth: cur.depth + 1,
               });
               hops.push({
@@ -462,7 +456,7 @@ export function traceKeyAcrossHierarchy(
                 toName: parentPlan.name,
                 toKey: parentKey,
                 flow,
-                typeMismatch: mismatchWithParent,
+                typeMismatch: !compatible,
                 depth: cur.depth + 2,
               });
               const nextToken = `${parentPlan.name}\0${parentKey}`;
@@ -483,8 +477,7 @@ export function traceKeyAcrossHierarchy(
                 toName: parentPlan.name,
                 toKey: parentKey,
                 flow,
-                typeMismatch:
-                  !parentType || !childType || parentType !== childType,
+                typeMismatch: !compatible,
                 depth: cur.depth + 1,
               });
               const nextToken = `${parentPlan.name}\0${parentKey}`;

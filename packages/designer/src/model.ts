@@ -172,6 +172,8 @@ export interface PlanLayout {
   entryPoints: Record<string, Point2D>;
   states: Record<string, Point2D>;
   transitions?: Record<string, Point2D[]>;
+  /** Internal old->new transition key renames so layout serializer preserves bend comments. */
+  transitionKeyRenames?: Record<string, string>;
 }
 
 export interface AlicaProject {
@@ -1168,6 +1170,22 @@ export function serializeLayoutYaml(
         yamlMapDelete(planMap, "transitions");
       } else {
         const trMap = ensureYamlMap(doc, planMap, "transitions");
+        // Apply tracked transition key renames in place first so inline comments
+        // attached to bend-point entries survive state/transition renames.
+        if (planLayout.transitionKeyRenames) {
+          for (const [oldKey, newKey] of Object.entries(
+            planLayout.transitionKeyRenames
+          )) {
+            if (
+              oldKey !== newKey &&
+              ownHas(planLayout.transitions, newKey) &&
+              yamlMapGet(trMap, oldKey) !== undefined &&
+              yamlMapGet(trMap, newKey) === undefined
+            ) {
+              yamlMapRenameKey(trMap, oldKey, newKey);
+            }
+          }
+        }
         for (const [trKey] of yamlMapEntries(trMap)) {
           if (!ownHas(planLayout.transitions, trKey)) {
             yamlMapDelete(trMap, trKey);
