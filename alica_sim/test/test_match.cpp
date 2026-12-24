@@ -202,6 +202,7 @@ public:
     void writeResult(JsonWriter& w) const override { _inner->writeResult(w); }
 
     MessageBusRules messageBusRules() const override { return _rules; }
+    void setPosition(int64_t agentId, AgentPosition position) { _positions[agentId] = position; }
     bool agentPosition(int64_t agentId, AgentPosition& out) const override
     {
         auto it = _positions.find(agentId);
@@ -274,6 +275,33 @@ TEST(MatchTest, PlayersOutOfRangeDoNotHearEachOther)
     match->stop();
 }
 
+TEST(MatchTest, PlayersThatComeIntoRangeLearnOfEachOtherWithinAboutASecond)
+{
+    MessageBusRules rules;
+    rules.maxRange = 15;
+    auto meet = [&](const MatchConfig& config) {
+        auto match = makeDeliveryMatch(config, rules, {{1, {0, 0}}, {2, {50, 0}}});
+        match->start();
+        while (match->now() < AlicaTime::milliseconds(1500)) {
+            match->tick();
+        }
+        EXPECT_EQ(knownAgents(*match, "t0p0"), (std::set<int64_t>{1}));
+        dynamic_cast<DeliveryWorld&>(match->world()).setPosition(2, {5, 0});
+        while (match->now() < AlicaTime::milliseconds(2700)) {
+            match->tick();
+        }
+        const std::set<int64_t> known = knownAgents(*match, "t0p0");
+        match->stop();
+        return known;
+    };
+    MatchConfig config = testConfig(1, 2, 5);
+    EXPECT_EQ(meet(config), (std::set<int64_t>{1, 2}));
+
+    // An interval set in the match config wins.
+    config.engine.emplace_back("Alica.AgentAnnouncementTimeInterval", YAML::Node(20));
+    EXPECT_EQ(meet(config), (std::set<int64_t>{1}));
+}
+
 TEST(MatchTest, DeliveryRulesAreInTheReplayHeaderAndKeepReplaysIdentical)
 {
     MessageBusRules rules;
@@ -289,7 +317,9 @@ TEST(MatchTest, DeliveryRulesAreInTheReplayHeaderAndKeepReplaysIdentical)
     };
     const std::string first = run(rules);
     EXPECT_EQ(first, run(rules));
-    const YAML::Node bus = YAML::Load(first.substr(0, first.find('\n')))["world"]["messageBus"];
+    const YAML::Node header = YAML::Load(first.substr(0, first.find('\n')));
+    EXPECT_EQ(header["match"]["effectiveConfig"]["t0p0"]["Alica"]["AgentAnnouncementTimeInterval"].as<int>(), 1);
+    const YAML::Node bus = header["world"]["messageBus"];
     ASSERT_TRUE(bus);
     EXPECT_EQ(bus["latency"].as<double>(), 0.03);
     EXPECT_EQ(bus["jitter"].as<double>(), 0.02);
@@ -297,7 +327,9 @@ TEST(MatchTest, DeliveryRulesAreInTheReplayHeaderAndKeepReplaysIdentical)
     EXPECT_EQ(bus["maxRange"].as<double>(), 15.0);
 
     const std::string plain = run(MessageBusRules{});
-    EXPECT_FALSE(YAML::Load(plain.substr(0, plain.find('\n')))["world"]["messageBus"]);
+    const YAML::Node plainHeader = YAML::Load(plain.substr(0, plain.find('\n')));
+    EXPECT_FALSE(plainHeader["world"]["messageBus"]);
+    EXPECT_EQ(plainHeader["match"]["effectiveConfig"]["t0p0"]["Alica"]["AgentAnnouncementTimeInterval"].as<int>(), 30);
 }
 
 TEST(MatchTest, TheEngineStartsNoThread)

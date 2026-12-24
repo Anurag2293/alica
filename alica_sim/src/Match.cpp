@@ -80,6 +80,19 @@ void checkRole(const TeamConfig& team, const PlayerConfig& player, const YAML::N
     }
 }
 
+// Players know a teammate only once they receive its announcement. When rules can lose one, the
+// default of 30 s between announcements would keep teammates strangers for that long.
+void announceMoreOften(const MatchConfig& config, std::vector<YAML::Node>& engineConfigs)
+{
+    const std::string key = "AgentAnnouncementTimeInterval";
+    if (std::any_of(config.engine.begin(), config.engine.end(), [&](const auto& option) { return option.first == "Alica." + key; })) {
+        return;
+    }
+    for (YAML::Node& engine : engineConfigs) {
+        engine["Alica"][key] = 1;
+    }
+}
+
 std::string makeTempDir()
 {
     std::string pattern = (fs::temp_directory_path() / "alica_sim.XXXXXX").string();
@@ -156,6 +169,10 @@ void Match::start()
     _world->configure(_config.worldParams, _config.seed);
 
     auto* deliveryWorld = dynamic_cast<MessageDeliveryWorld*>(_world.get());
+    const MessageBusRules rules = deliveryWorld ? deliveryWorld->messageBusRules() : MessageBusRules{};
+    if (rules.maxRange > 0.0 || rules.dropProbability > 0.0) {
+        announceMoreOften(_config, engineConfigs);
+    }
     int owner = 0;
     for (size_t teamIndex = 0; teamIndex < _config.teams.size(); ++teamIndex) {
         const TeamConfig& team = _config.teams[teamIndex];
@@ -163,8 +180,8 @@ void Match::start()
         _buses.back()->hold();
         if (deliveryWorld) {
             const uint64_t busSeed = _config.seed ^ (static_cast<uint64_t>(teamIndex + 1) * 0x517cc1b727220a95ULL);
-            _buses.back()->configure(deliveryWorld->messageBusRules(), busSeed,
-                    [deliveryWorld](int64_t agentId, AgentPosition& out) { return deliveryWorld->agentPosition(agentId, out); });
+            _buses.back()->configure(
+                    rules, busSeed, [deliveryWorld](int64_t agentId, AgentPosition& out) { return deliveryWorld->agentPosition(agentId, out); });
         }
         _factories.push_back(_makeTeamFactory(team));
         for (size_t playerIndex = 0; playerIndex < team.players.size(); ++playerIndex) {

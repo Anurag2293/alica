@@ -142,6 +142,10 @@ message is sent:
 The random numbers come from the match seed and the team's index. The buses hold what players send
 while the match starts until all of them have joined.
 
+Players know a teammate only once they receive its announcement. With `maxRange` or
+`dropProbability` set, `Alica.AgentAnnouncementTimeInterval` therefore defaults to 1 s instead of
+30 s, so players that come into range soon learn of each other.
+
 ### World plugin
 
 ```cpp
