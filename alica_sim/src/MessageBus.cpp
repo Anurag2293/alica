@@ -96,6 +96,10 @@ void MessageBus::leave(int member)
 
 void MessageBus::post(int sender, AlicaMessage msg, AlicaTime sentAt)
 {
+    if (_holding) {
+        _held.push_back(HeldMessage{sender, std::move(msg), sentAt});
+        return;
+    }
     if (_rules.isDefault()) {
         _queue.push_back(Envelope{sentAt, _nextSeq++, sender, -1, std::move(msg)});
         return;
@@ -134,6 +138,16 @@ void MessageBus::post(int sender, AlicaMessage msg, AlicaTime sentAt)
             delay = delay + AlicaTime::nanoseconds(static_cast<int64_t>(nextRand() % span));
         }
         _queue.push_back(Envelope{sentAt + delay, _nextSeq++, sender, static_cast<int>(i), msg});
+    }
+}
+
+void MessageBus::release()
+{
+    _holding = false;
+    std::vector<HeldMessage> held;
+    held.swap(_held);
+    for (HeldMessage& h : held) {
+        post(h.sender, std::move(h.msg), h.sentAt);
     }
 }
 

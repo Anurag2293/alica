@@ -42,7 +42,12 @@ public:
     void deliver();
     void deliver(AlicaTime now);
 
-    size_t pending() const { return _queue.size(); }
+    // Between hold() and release(), posted messages are kept back. release() sends them under the
+    // rules, in post order, so members that joined in the meantime are recipients too.
+    void hold() { _holding = true; }
+    void release();
+
+    size_t pending() const { return _queue.size() + _held.size(); }
 
 private:
     struct Member
@@ -61,6 +66,13 @@ private:
         AlicaMessage msg;
     };
 
+    struct HeldMessage
+    {
+        int sender = -1;
+        AlicaMessage msg;
+        AlicaTime sentAt = AlicaTime::zero();
+    };
+
     uint64_t nextRand();
     double nextUnitDouble();
 
@@ -70,6 +82,8 @@ private:
     PositionLookup _positionLookup;
     std::vector<std::shared_ptr<const Member>> _members;
     std::vector<Envelope> _queue;
+    bool _holding = false;
+    std::vector<HeldMessage> _held;
 };
 
 class SimCommunication : public IAlicaCommunication

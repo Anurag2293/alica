@@ -3,9 +3,11 @@
 #include <alica_sim/Match.h>
 #include <alica_sim/Runner.h>
 
+#include <engine/AlicaEngine.h>
 #include <engine/IUtilityCreator.h>
 #include <engine/blackboard/Blackboard.h>
 #include <engine/logging/Logging.h>
+#include <engine/teammanager/TeamManager.h>
 
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
@@ -14,6 +16,8 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -21,6 +25,17 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+
+namespace alica
+{
+
+class AlicaTestsEngineGetter
+{
+public:
+    static const AlicaEngine& getEngine(const AlicaContext& context) { return *context._engine; }
+};
+
+} // namespace alica
 
 namespace alica::sim
 {
@@ -163,6 +178,126 @@ TEST(MatchTest, ReplaysAreIdenticalAcrossRunsAndSpeeds)
     YAML::Node result = YAML::Load(all.back());
     EXPECT_EQ(result["ticks"].as<int>(), 120);
     EXPECT_EQ(result["result"]["t0p0"]["events"].size(), 5u);
+}
+
+// The test world with delivery rules and fixed player positions.
+class DeliveryWorld : public World, public MessageDeliveryWorld
+{
+public:
+    DeliveryWorld(std::unique_ptr<World> inner, const MessageBusRules& rules, std::map<int64_t, AgentPosition> positions)
+            : _inner(std::move(inner))
+            , _rules(rules)
+            , _positions(std::move(positions))
+    {
+    }
+    std::string name() const override { return _inner->name(); }
+    std::string rulesVersion() const override { return _inner->rulesVersion(); }
+    void configure(const YAML::Node& params, uint64_t seed) override { _inner->configure(params, seed); }
+    std::any addAgent(const AgentSpec& spec) override { return _inner->addAgent(spec); }
+    void sense(AlicaTime now) override { _inner->sense(now); }
+    void step(AlicaTime now, AlicaTime dt) override { _inner->step(now, dt); }
+    bool finished() const override { return _inner->finished(); }
+    void writeHeader(JsonWriter& w) const override { _inner->writeHeader(w); }
+    void writeFrame(JsonWriter& w) const override { _inner->writeFrame(w); }
+    void writeResult(JsonWriter& w) const override { _inner->writeResult(w); }
+
+    MessageBusRules messageBusRules() const override { return _rules; }
+    bool agentPosition(int64_t agentId, AgentPosition& out) const override
+    {
+        auto it = _positions.find(agentId);
+        if (it == _positions.end()) {
+            return false;
+        }
+        out = it->second;
+        return true;
+    }
+
+private:
+    std::unique_ptr<World> _inner;
+    MessageBusRules _rules;
+    std::map<int64_t, AgentPosition> _positions;
+};
+
+std::unique_ptr<Match> makeDeliveryMatch(
+        const MatchConfig& config, const MessageBusRules& rules, std::map<int64_t, AgentPosition> positions = {}, std::ostream* replay = nullptr)
+{
+    LoadedWorld world = loadWorld(config.worldPlugin, {ALICA_SIM_TEST_WORLD_DIR});
+    MatchOptions options;
+    options.replay = replay;
+    return std::make_unique<Match>(
+            config, std::make_unique<DeliveryWorld>(std::move(world.world), rules, std::move(positions)),
+            [](const TeamConfig& team) { return std::make_unique<DynamicTeamFactory>(team); }, options);
+}
+
+std::set<int64_t> knownAgents(Match& match, const std::string& agent)
+{
+    std::set<int64_t> ids;
+    for (AgentId id : AlicaTestsEngineGetter::getEngine(match.agent(agent).context()).getTeamManager().getActiveAgentIds()) {
+        ids.insert(static_cast<int64_t>(id));
+    }
+    return ids;
+}
+
+TEST(MatchTest, WithLatencyEveryPlayerHearsTheOthersAfterTheSameDelay)
+{
+    MessageBusRules rules;
+    rules.latency = AlicaTime::milliseconds(50);
+    auto match = makeDeliveryMatch(testConfig(1, 3, 1), rules);
+    match->start();
+    const std::vector<std::string> names{"t0p0", "t0p1", "t0p2"};
+    for (int tick = 0; tick < 5; ++tick) { // up to t = 40 ms
+        match->tick();
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        EXPECT_EQ(knownAgents(*match, names[i]), (std::set<int64_t>{static_cast<int64_t>(i) + 1})) << names[i];
+    }
+    match->tick(); // the messages arrive at t = 50 ms
+    match->tick(); // the engines take them in at their next iteration, t = 67 ms
+    for (const std::string& name : names) {
+        EXPECT_EQ(knownAgents(*match, name), (std::set<int64_t>{1, 2, 3})) << name;
+    }
+    match->stop();
+}
+
+TEST(MatchTest, PlayersOutOfRangeDoNotHearEachOther)
+{
+    MessageBusRules rules;
+    rules.maxRange = 10;
+    auto match = makeDeliveryMatch(testConfig(1, 3, 0.5), rules, {{1, {0, 0}}, {2, {6, 0}}, {3, {12, 0}}});
+    match->start();
+    while (!match->finished()) {
+        match->tick();
+    }
+    EXPECT_EQ(knownAgents(*match, "t0p0"), (std::set<int64_t>{1, 2}));
+    EXPECT_EQ(knownAgents(*match, "t0p1"), (std::set<int64_t>{1, 2, 3}));
+    EXPECT_EQ(knownAgents(*match, "t0p2"), (std::set<int64_t>{2, 3}));
+    match->stop();
+}
+
+TEST(MatchTest, DeliveryRulesAreInTheReplayHeaderAndKeepReplaysIdentical)
+{
+    MessageBusRules rules;
+    rules.latency = AlicaTime::milliseconds(30);
+    rules.jitter = AlicaTime::milliseconds(20);
+    rules.dropProbability = 0.25;
+    rules.maxRange = 15;
+    auto run = [](const MessageBusRules& r) {
+        std::ostringstream replay;
+        auto match = makeDeliveryMatch(testConfig(2, 2, 1.2), r, {}, &replay);
+        runMatch(*match, 0);
+        return replay.str();
+    };
+    const std::string first = run(rules);
+    EXPECT_EQ(first, run(rules));
+    const YAML::Node bus = YAML::Load(first.substr(0, first.find('\n')))["world"]["messageBus"];
+    ASSERT_TRUE(bus);
+    EXPECT_EQ(bus["latency"].as<double>(), 0.03);
+    EXPECT_EQ(bus["jitter"].as<double>(), 0.02);
+    EXPECT_EQ(bus["dropProbability"].as<double>(), 0.25);
+    EXPECT_EQ(bus["maxRange"].as<double>(), 15.0);
+
+    const std::string plain = run(MessageBusRules{});
+    EXPECT_FALSE(YAML::Load(plain.substr(0, plain.find('\n')))["world"]["messageBus"]);
 }
 
 TEST(MatchTest, TheEngineStartsNoThread)

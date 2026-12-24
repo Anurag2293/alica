@@ -201,6 +201,30 @@ TEST(MessageBusTest, DropAndJitterAreDeterministicForSameSeed)
     EXPECT_NE(first, other);
 }
 
+TEST(MessageBusTest, HeldMessagesReachMembersThatJoinBeforeTheRelease)
+{
+    MessageBus bus;
+    MessageBusRules rules;
+    rules.latency = AlicaTime::milliseconds(50);
+    bus.configure(rules, 42);
+    bus.hold();
+
+    Inbox inbox;
+    int a = bus.join(inbox.handlers("a"), "a", 1);
+    bus.post(a, query(1), AlicaTime::zero());
+    int b = bus.join(inbox.handlers("b"), "b", 2);
+    bus.post(b, query(2), AlicaTime::zero());
+    bus.deliver(AlicaTime::milliseconds(50));
+    EXPECT_TRUE(inbox.received.empty());
+    EXPECT_EQ(bus.pending(), 2u);
+
+    bus.release();
+    bus.deliver(AlicaTime::milliseconds(49));
+    EXPECT_TRUE(inbox.received.empty());
+    bus.deliver(AlicaTime::milliseconds(50));
+    EXPECT_EQ(inbox.received, (std::vector<std::string>{"b:query:1", "a:query:2"}));
+}
+
 TEST(MessageBusTest, RejectsInvalidRules)
 {
     MessageBus bus;

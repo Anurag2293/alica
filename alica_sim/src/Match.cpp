@@ -160,6 +160,7 @@ void Match::start()
     for (size_t teamIndex = 0; teamIndex < _config.teams.size(); ++teamIndex) {
         const TeamConfig& team = _config.teams[teamIndex];
         _buses.push_back(std::make_unique<MessageBus>());
+        _buses.back()->hold();
         if (deliveryWorld) {
             const uint64_t busSeed = _config.seed ^ (static_cast<uint64_t>(teamIndex + 1) * 0x517cc1b727220a95ULL);
             _buses.back()->configure(deliveryWorld->messageBusRules(), busSeed,
@@ -183,6 +184,10 @@ void Match::start()
             }
             _agents.back()->start(_factories.back()->creators());
         }
+    }
+    // Every player has joined by now, so what the first ones sent while starting reaches the later ones.
+    for (auto& bus : _buses) {
+        bus->release();
     }
 
     writeHeader();
