@@ -80,7 +80,7 @@ export function RolesView({
                       val = prioVal;
                     }
                   }
-                  const displayVal = val ?? 0;
+                  const displayVal = val ?? project.defaultPriority;
                   return (
                     <td key={task}>
                       {readOnly ? (

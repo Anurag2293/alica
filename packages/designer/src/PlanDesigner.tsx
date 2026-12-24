@@ -970,7 +970,9 @@ export function PlanDesigner({
                   const current = ownGet(selectedChild.in, ck.name);
                   const compatibleParentKeys = Object.values(
                     activePlan.blackboard
-                  ).filter((pk) => pk.type === ck.type);
+                  ).filter(
+                    (pk) => ck.type === "std::any" || pk.type === ck.type
+                  );
                   return (
                     <div key={ck.name} className="ad-mapping-row">
                       <span className="ad-mono ad-small">
@@ -1281,7 +1283,7 @@ export function PlanDesigner({
                         <option value="double">double</option>
                         <option value="int64">int64</option>
                         <option value="bool">bool</option>
-                        <option value="string">string</option>
+                        <option value="std::string">std::string</option>
                       </select>
                       <button
                         type="button"

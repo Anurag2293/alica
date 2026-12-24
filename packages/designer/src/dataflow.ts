@@ -225,13 +225,14 @@ export function buildPlanDataFlow(
         });
       } else if (mapping.key) {
         const parentDef = ownGet(plan.blackboard, mapping.key);
-        const mismatch =
-          !parentDef || !targetDef || parentDef.type !== targetDef.type;
+        const typesDiffer =
+          targetDef?.type !== "std::any" && parentDef?.type !== targetDef?.type;
+        const mismatch = !parentDef || !targetDef || typesDiffer;
         const reason = !parentDef
           ? `Missing plan key '${mapping.key}'`
           : !targetDef
           ? `Unknown condition key '${condKey}'`
-          : parentDef.type !== targetDef.type
+          : typesDiffer
           ? `${parentDef.type} ≠ ${targetDef.type}`
           : undefined;
         wires.push({
@@ -389,7 +390,9 @@ export function traceKeyAcrossHierarchy(
             toKey: condKey,
             flow: "in",
             typeMismatch:
-              !parentType || !targetType || parentType !== targetType,
+              !parentType ||
+              !targetType ||
+              (targetType !== "std::any" && parentType !== targetType),
             depth: cur.depth + 1,
           });
         }

@@ -251,11 +251,10 @@ function remapLayoutTransitionBendPoints(
     const mappedKey = oldToNew.get(oldKey);
     if (mappedKey !== undefined) {
       ownSet(nextTrs, mappedKey, pts);
+      // Record the direct step as well as the chained one: the sidecar text holds
+      // the original key before the first save and `oldKey` after it.
       if (mappedKey !== oldKey) {
-        const alreadyChained = Object.values(renames).includes(mappedKey);
-        if (!alreadyChained) {
-          ownSet(renames, oldKey, mappedKey);
-        }
+        ownSet(renames, oldKey, mappedKey);
       }
     }
   }
@@ -1279,6 +1278,16 @@ function rewriteConditionField(
   }
 }
 
+/** Children are referenced by bare name, so a name shared across kinds is ambiguous. */
+function isElementNameTaken(project: AlicaProject, name: string): boolean {
+  return (
+    ownHas(project.plans, name) ||
+    ownHas(project.behaviours, name) ||
+    ownHas(project.plantypes, name) ||
+    ownHas(project.placeholders, name)
+  );
+}
+
 export function renameElementProjectWide(
   project: AlicaProject,
   kind: "plan" | "behaviour" | "task" | "condition" | "role",
@@ -1289,7 +1298,7 @@ export function renameElementProjectWide(
   if (!trimmed || oldName === trimmed) return project;
 
   if (kind === "plan") {
-    if (!ownHas(project.plans, oldName) || ownHas(project.plans, trimmed))
+    if (!ownHas(project.plans, oldName) || isElementNameTaken(project, trimmed))
       return project;
     return mutateYamlProject(
       project,
@@ -1365,7 +1374,7 @@ export function renameElementProjectWide(
   if (kind === "behaviour") {
     if (
       !ownHas(project.behaviours, oldName) ||
-      ownHas(project.behaviours, trimmed)
+      isElementNameTaken(project, trimmed)
     )
       return project;
     return mutateYamlProject(project, (_doc, root) => {
@@ -1618,6 +1627,22 @@ export function renameElementProjectWide(
   return project;
 }
 
+/** True when a guard reads child results, via an expr built-in or alica_standard_library. */
+function guardReadsChildOutcome(
+  project: AlicaProject,
+  tr: TransitionDef
+): boolean {
+  const def = tr.condition
+    ? resolveCondition(project, tr.condition)
+    : undefined;
+  const expr = tr.expr ?? def?.expr ?? "";
+  const name = def?.name ?? tr.condition?.replace(/^.*\//, "") ?? "";
+  return (
+    /\b(any_child|all_child|child)_(success|failure)\s*\(/.test(expr) ||
+    /^(AnyChild|AllChild|IsChild)(Success|Failure)$/.test(name)
+  );
+}
+
 /**
  * Extract a subset of states from a plan into a brand-new child plan,
  * replacing them with a single wrapper state running the new child plan.
@@ -1641,10 +1666,7 @@ export function extractStatesToSubplan(
     !parent ||
     !subName ||
     !taskName ||
-    ownHas(project.plans, subName) ||
-    ownHas(project.behaviours, subName) ||
-    ownHas(project.plantypes, subName) ||
-    ownHas(project.placeholders, subName) ||
+    isElementNameTaken(project, subName) ||
     TERMINAL_KEY_RE.test(subName) ||
     stateNames.length === 0
   ) {
@@ -1689,24 +1711,11 @@ export function extractStatesToSubplan(
     else if (fromIn !== toIn) trClass.set(tr.id, "boundary");
     else trClass.set(tr.id, "external");
 
-    // Reject outgoing boundary transitions whose guard depends on a moved state's
-    // direct child outcome (any_child_success / any_child_failure): re-sourcing
-    // them onto a subplan wrapper without terminal states would silently prevent
-    // those exits from ever firing.
-    if (fromIn && !toIn) {
-      const condDef = tr.condition
-        ? resolveCondition(project, tr.condition)
-        : undefined;
-      const exprText = tr.expr ?? condDef?.expr ?? "";
-      const bareCondName = tr.condition
-        ? tr.condition.slice(tr.condition.lastIndexOf("/") + 1)
-        : "";
-      if (
-        /\bany_child_(success|failure)\s*\(/.test(exprText) ||
-        /^AnyChild(Success|Failure)$/.test(bareCondName)
-      ) {
-        return project;
-      }
+    // Reject outgoing boundary transitions whose guard depends on the outcome of a
+    // moved state's children: re-sourced onto a wrapper around a subplan without
+    // terminal states, they would silently never fire.
+    if (fromIn && !toIn && guardReadsChildOutcome(project, tr)) {
+      return project;
     }
   }
 

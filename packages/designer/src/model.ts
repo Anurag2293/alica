@@ -15,6 +15,7 @@ import {
 export const ALICA_INT_MAX = 2147483647;
 export const DEFAULT_SYNC_TIMEOUT = 10000;
 export const DEFAULT_TALK_TIMEOUT = 30;
+export const DEFAULT_ROLE_PRIORITY = 0.5;
 export const DEFAULT_BEHAVIOUR_FREQUENCY = 30;
 
 function detectIndentSeq(yamlText: string): boolean {
@@ -189,6 +190,8 @@ export interface AlicaProject {
   plantypes: Record<string, PlanTypeDef>;
   placeholders: Record<string, PlaceholderDef>;
   roleSetName: string;
+  /** Priority the engine uses for a task that a role does not list. */
+  defaultPriority: number;
   roles: Record<string, RoleDef>;
   layout: Record<string, PlanLayout>;
 }
@@ -665,6 +668,7 @@ export function createEmptyProject(sourceYaml = ""): AlicaProject {
     plantypes: dict(),
     placeholders: dict(),
     roleSetName: "RoleSet",
+    defaultPriority: DEFAULT_ROLE_PRIORITY,
     roles: dict(),
     layout: dict(),
   };
@@ -1010,6 +1014,9 @@ export function parseAlicaYaml(
   if (isMap(rsNode)) {
     const rsName = scalarString(yamlMapGet(rsNode, "name"));
     if (rsName) project.roleSetName = rsName;
+    project.defaultPriority =
+      scalarNumber(yamlMapGet(rsNode, "defaultPriority")) ??
+      DEFAULT_ROLE_PRIORITY;
     const rolesNode = yamlMapGet(rsNode, "roles");
     if (isMap(rolesNode)) {
       for (const [roleName, roleRaw] of yamlMapEntries(rolesNode)) {
@@ -1736,7 +1743,10 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
               element: tr.id,
               message: `Transition '${tr.from} -> ${tr.to}' maps unknown plan key '${mapping.key}'.`,
             });
-          } else if (parentDef.type !== condDef.type) {
+          } else if (
+            condDef.type !== "std::any" &&
+            parentDef.type !== condDef.type
+          ) {
             findings.push({
               severity: "error",
               code: "key-type-mismatch",

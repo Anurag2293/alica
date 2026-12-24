@@ -814,4 +814,207 @@ roleset:
     p = deleteState(p, "OffensePlan", "Recover");
     expect(p.plans["OffensePlan"]!.states["Recover"]).toBeUndefined();
   });
+
+  it("traces up into a std::any receiver without false mismatches", () => {
+    const module = (child: string, rootType: string) => `
+task_repository:
+  tasks: [Play]
+plantypes:
+  Choice:
+    plans: [Child, Other]
+plans:
+  Root:
+    master: true
+    blackboard:
+      k: ${rootType}
+    entryPoints:
+      - { task: Play, state: S1 }
+    states:
+      S1:
+        - ${child}:
+            out: { k: k }
+  Child:
+    blackboard:
+      k: int64
+    entryPoints:
+      - { task: Play, state: S2 }
+    states:
+      S2: []
+  Other:
+    blackboard:
+      k: double
+    entryPoints:
+      - { task: Play, state: S3 }
+    states:
+      S3: []
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`;
+    const traceUp = (yaml: string, plan: string) =>
+      traceKeyAcrossHierarchy(parseAlicaYaml(yaml).project!, plan, "k")
+        .filter((h) => h.direction === "up")
+        .map((h) => [h.toName, h.typeMismatch]);
+
+    const plain = module("Other", "std::any");
+    expect(checkProjectClient(parseAlicaYaml(plain).project!)).toEqual([]);
+    expect(traceUp(plain, "Other")).toEqual([["Root", false]]);
+
+    const choice = module("Choice", "std::any");
+    expect(checkProjectClient(parseAlicaYaml(choice).project!)).toEqual([]);
+    for (const plan of ["Child", "Other"]) {
+      expect(traceUp(choice, plan)).toEqual([
+        ["Choice", false],
+        ["Root", false],
+      ]);
+    }
+
+    // A real mismatch is still flagged, on the hop into the receiver.
+    expect(traceUp(module("Other", "int64"), "Other")).toEqual([
+      ["Root", true],
+    ]);
+    expect(traceUp(module("Choice", "int64"), "Other")).toEqual([
+      ["Choice", false],
+      ["Root", true],
+    ]);
+  });
+
+  it("keeps the inline comment on bend points through state renames", () => {
+    const layoutText = `Offense:
+  states:
+    GetBall: [100, 100]
+  transitions:
+    GetBall -> PassToMate: [[150.5, 150.25]] # moved bend
+`;
+    const original = parseAlicaYaml(FOOTBALL_YAML, layoutText).project!;
+    const grab = renameState(original, "Offense", "GetBall", "Grab");
+    const grabText = serializeLayoutYaml(grab.layout, layoutText);
+    expect(grabText).toContain(
+      "Grab -> PassToMate: [[150.5, 150.25]] # moved bend"
+    );
+    expect(grabText).not.toContain("GetBall");
+
+    // A second rename keeps it too, whether or not the first one was saved.
+    const fetch = renameState(grab, "Offense", "Grab", "Fetch");
+    for (const savedText of [grabText, layoutText]) {
+      expect(serializeLayoutYaml(fetch.layout, savedText)).toContain(
+        "Fetch -> PassToMate: [[150.5, 150.25]] # moved bend"
+      );
+    }
+  });
+
+  it("rejects extracting states whose exits read a child outcome", () => {
+    const football = parseAlicaYaml(FOOTBALL_YAML).project!;
+    expect(
+      extractStatesToSubplan(
+        football,
+        "Offense",
+        ["Receiving", "Finish"],
+        "Sub",
+        "Attack"
+      )
+    ).toBe(football);
+
+    const extractWithGuard = (guard: string) => {
+      const { project } = parseAlicaYaml(`
+task_repository:
+  tasks: [Play]
+condition_repository:
+  name: Conds
+  conditions:
+    AnyChildFailure: { library: alica_standard_library }
+    AllChildSuccess: { library: alica_standard_library }
+    ShotDone: { expr: "child_success('Shoot')" }
+behaviours:
+  Shoot: {}
+plans:
+  Root:
+    master: true
+    entryPoints:
+      - { task: Play, state: A }
+    states:
+      A: [Shoot]
+      B: []
+    transitions:
+      - A -> B: ${guard}
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`);
+      const next = extractStatesToSubplan(
+        project!,
+        "Root",
+        ["A"],
+        "Sub",
+        "Play"
+      );
+      return next === project ? "rejected" : "extracted";
+    };
+    for (const guard of [
+      "Conds/AnyChildFailure",
+      "AllChildSuccess",
+      "ShotDone",
+      '{ expr: "any_child_success() || state_time() >= 2.0" }',
+      '{ expr: "all_child_failure()" }',
+      "{ expr: \"child_failure('Shoot')\" }",
+    ]) {
+      expect([guard, extractWithGuard(guard)]).toEqual([guard, "rejected"]);
+    }
+    expect(extractWithGuard('{ expr: "state_time() >= 2.0" }')).toBe(
+      "extracted"
+    );
+  });
+
+  it("accepts any plan key type for a std::any condition key", () => {
+    const { project } = parseAlicaYaml(`
+task_repository:
+  tasks: [Play]
+condition_repository:
+  conditions:
+    Check:
+      library: conditions
+      blackboard: { v: std::any, d: double }
+plans:
+  Root:
+    master: true
+    blackboard: { k: double, any: std::any }
+    entryPoints:
+      - { task: Play, state: A }
+    states:
+      A: []
+      B: []
+    transitions:
+      - A -> B: { condition: Check, in: { v: k, d: any } }
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`);
+    const findings = checkProjectClient(project!);
+    expect(findings.map((f) => f.code)).toEqual(["key-type-mismatch"]);
+    expect(findings[0]!.message).toContain("'any' (std::any)");
+    expect(
+      buildPlanDataFlow(project!, "Root").wires.map((w) => [
+        w.targetKey,
+        w.mismatch,
+      ])
+    ).toEqual([
+      ["v", false],
+      ["d", true],
+    ]);
+    const trace = (key: string) =>
+      traceKeyAcrossHierarchy(project!, "Root", key).map((h) => h.typeMismatch);
+    expect(trace("k")).toEqual([false]);
+    expect(trace("any")).toEqual([true]);
+  });
+
+  it("rejects renames that make a child reference ambiguous", () => {
+    const { project } = parseAlicaYaml(FOOTBALL_YAML);
+    const behaviour = Object.keys(project!.behaviours)[0]!;
+    expect(
+      renameElementProjectWide(project!, "plan", "Offense", behaviour)
+    ).toBe(project);
+    expect(
+      renameElementProjectWide(project!, "behaviour", behaviour, "Offense")
+    ).toBe(project);
+  });
 });
