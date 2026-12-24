@@ -497,6 +497,8 @@ public:
     /**
      * Snapshot the agent's current role and active plan/state/task tree for
      * replay recording and live plan inspection.
+     * Call it only while the engine is not ticking, for example between ticks of a
+     * single-threaded scheduler: the engine may delete running plans during a tick.
      */
     AgentPlanSnapshot getActivePlanSnapshot() const;
 

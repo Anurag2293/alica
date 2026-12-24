@@ -651,4 +651,3 @@ def test_validate_and_forward_record_agent_states(tmp_path):
     )
     loaded = yaml.safe_load(captured_yaml.read_text(encoding="utf-8"))
     assert loaded["recordAgentStates"] is True
-

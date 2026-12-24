@@ -282,6 +282,12 @@ JSON Lines, one object per line:
 2. One line per recorded frame: `{"t": <seconds>, "tick": <n>, ...writeFrame}`.
 3. Last line: `{"result": {...writeResult}, "ticks": <n>}`.
 
+With `recordAgentStates: true` in the match config, each frame also has `agentStates` after
+`tick`, keyed by player name: `{"role": <role>, "active": [{"plan", "state"?, "task"?, "behaviour"?}]}`.
+`active` lists the agent's active plan tree in depth-first order, `behaviour: true` marks a
+behaviour, and the list is empty before the engine's first tick. Without the option the replay
+is unchanged.
+
 `match` is the whole match config after defaults and path resolution: world plugin and params,
 seed, dt, duration, recordEvery, engine options, and every team with its role set, master plan
 and players with their params. `provenance` identifies everything else the result depends on:
@@ -316,6 +322,7 @@ seed: 42
 dt: 0.01 # seconds
 duration: 300 # seconds of match time
 recordEvery: 3 # ticks
+recordAgentStates: false # record each agent's role and active plans in every frame
 engine: # match-wide engine options
   Alica.EngineFrequency: 30
 teams:
@@ -330,9 +337,9 @@ teams:
 
 Relative paths are resolved against the config file's folder. `world.plugin`, `duration`,
 `teams` and, per team, `name`, `plans`, `masterPlan` and `players` (each with `name` and `id`)
-are required. The defaults are `seed: 0`, `dt: 0.01`, `recordEvery: 1`, `roleSet: RoleSet`,
-no `libraries`, and empty `params` and `local`. `engine` takes dotted keys, nested mappings or
-both. Team names are unique.
+are required. The defaults are `seed: 0`, `dt: 0.01`, `recordEvery: 1`,
+`recordAgentStates: false`, `roleSet: RoleSet`, no `libraries`, and empty
+`params` and `local`. `engine` takes dotted keys, nested mappings or both. Team names are unique.
 
 `dt` and `duration` become integer nanoseconds: a plain decimal digit by digit, rounded at the
 tenth fractional digit, any other number through a double. The checks run on the result: `dt`
