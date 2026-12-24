@@ -118,6 +118,18 @@ describe("parseReplay", () => {
     ]);
   });
 
+  it.each([["xy"], [[{ role: "a" }]], [null]])(
+    "drops a malformed agentStates value %j",
+    (agentStates) => {
+      const frame = JSON.stringify({ t: 0, tick: 0, agentStates });
+      const replay = parseReplay([HEADER, frame, RESULT].join("\n"));
+      expect(replay.frames[0]).toEqual({ t: 0, tick: 0 });
+      expect(
+        extractLiveAgentHighlights(replay.frames[0], replay.header)
+      ).toEqual([]);
+    }
+  );
+
   it("supports UTF-8 BOM, CRLF line endings, and custom world parsers", () => {
     const raw = `\uFEFF${HEADER}\r\n\r\n${FRAME_0}\r\n${FRAME_3}\r\n${RESULT}`;
     const replay = parseReplay(raw, {

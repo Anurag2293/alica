@@ -734,12 +734,17 @@ export class ReplayBuilder<
       throw wrapWorldParserError(err, lineNo);
     }
 
-    this.frames.push({
+    const frame: ReplayFrame<TWorldFrame> = {
       ...worldFrame,
       t,
       tick,
       ...(agentStates ? { agentStates } : {}),
-    });
+    };
+    if (!agentStates && hasOwn(parsed, "agentStates")) {
+      // A malformed value must not reach consumers through the world frame.
+      delete frame.agentStates;
+    }
+    this.frames.push(frame);
   }
 
   snapshot(): Replay<TWorldHeader, TWorldFrame, TWorldResult> | null {
