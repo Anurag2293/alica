@@ -6,14 +6,17 @@ import {
   ALICA_INT_MAX,
   addBlackboardKey,
   addChildToState,
+  addEntryPoint,
   addState,
   addTransition,
   autoArrangePlan,
   buildHierarchy,
   buildPlanDataFlow,
   buildUsageIndex,
+  childRefFor,
   checkProjectClient,
   computeAutoLayout,
+  deleteEntryPoint,
   deleteState,
   deleteTransition,
   extractStatesToSubplan,
@@ -1016,5 +1019,268 @@ roleset:
     expect(
       renameElementProjectWide(project!, "behaviour", behaviour, "Offense")
     ).toBe(project);
+  });
+
+  const codes = (project: ReturnType<typeof parseAlicaYaml>["project"]) =>
+    checkProjectClient(project!).map((f) => f.code);
+
+  it("leaves an unreadable layout sidecar as it is", () => {
+    const { project } = parseAlicaYaml(FOOTBALL_YAML);
+    const arranged = autoArrangePlan(project!, "Offense");
+    for (const broken of [
+      "Offense:\n  states:\n    GetBall: [1, 2]\n    GetBall: [3, 4]\n",
+      "Offense:\n\tstates: {}\n",
+      "- not a mapping\n",
+    ]) {
+      expect(serializeLayoutYaml(arranged.layout, broken)).toBe(broken);
+    }
+  });
+
+  it("rewrites only the positions that moved", () => {
+    const layoutText = `Offense:
+  states:
+    GetBall: [100.5, 100] # hand placed
+    GetOpen: [200, 300] # moves
+`;
+    const project = parseAlicaYaml(FOOTBALL_YAML, layoutText).project!;
+    expect(serializeLayoutYaml(project.layout, layoutText)).toBe(layoutText);
+    const same = { x: 200, y: 300 };
+    expect(moveStateNode(project, "Offense", "GetOpen", same)).toBe(project);
+    const moved = moveStateNode(project, "Offense", "GetOpen", {
+      x: 240,
+      y: 300,
+    });
+    expect(serializeLayoutYaml(moved.layout, layoutText)).toBe(
+      layoutText.replace("[200, 300]", "[240, 300]")
+    );
+  });
+
+  it("quotes new names that alicaplan would read as booleans or numbers", () => {
+    let project = parseAlicaYaml(FOOTBALL_YAML).project!;
+    project = addState(project, "Offense", "Off");
+    project = renameState(project, "Offense", "GetOpen", "On");
+    project = addBlackboardKey(project, "Offense", {
+      name: "yes",
+      type: "double",
+    });
+    project = addState(project, "Offense", "1_0");
+    const out = serializeProjectToYaml(project);
+    expect(out).toContain('"Off": []');
+    expect(out).toContain('"On":');
+    expect(out).toContain('state: "On"');
+    expect(out).toContain('"yes": double');
+    expect(out).toContain('"1_0": []');
+    // Ordinary names stay plain, and the source's own scalars are not touched.
+    expect(out).toContain("PassToMate:");
+    expect(out).toContain("On -> Receiving");
+  });
+
+  it("writes constants in the {value: ...} form that alicaplan needs", () => {
+    const { project } = parseAlicaYaml(FOOTBALL_YAML);
+    for (const value of [0.5, true, "fast"]) {
+      const next = setChildInMapping(
+        project!,
+        "Offense",
+        "PassToMate",
+        0,
+        "power",
+        { kind: "value", value }
+      );
+      expect(serializeProjectToYaml(next)).toMatch(
+        new RegExp(`power:\\s*\\{?\\s*value: ${value}`)
+      );
+    }
+  });
+
+  it("keeps the comment on an edited priority and edits a role without a body", () => {
+    const { project } = parseAlicaYaml(`
+task_repository:
+  tasks: [Play]
+roleset:
+  roles:
+    Striker:
+      priorities:
+        Play: 0.9 # tuned in sim
+    Sub:
+`);
+    let next = updateRolePriority(project!, "Striker", "Play", 0.8);
+    next = updateRolePriority(next, "Sub", "Play", 0.3);
+    expect(serializeProjectToYaml(next)).toContain("Play: 0.8 # tuned in sim");
+    expect(next.roles["Sub"]!.priorities).toEqual({ Play: 0.3 });
+  });
+
+  const GUARDED_YAML = `
+library: demo
+task_repository:
+  tasks: [Defend, Rest]
+condition_repository:
+  conditions:
+    Done: { expr: "child_success('Block')" }
+    IsChildSuccess:
+      library: alica_standard_library
+      blackboard: { childName: std::string }
+behaviours:
+  Block: {}
+plans:
+  Shoot:
+    entryPoints:
+      - { task: Defend, state: S }
+    states:
+      S: [Block]
+      success: null
+    transitions:
+      - S -> success: Done
+  Root:
+    entryPoints:
+      - { task: Defend, state: Mark }
+      - { task: Defend, state: Idle }
+    states:
+      Mark: [Shoot]
+      Idle: []
+      Won:
+        terminal: success
+        post:
+          quantifiers:
+            - { scope: "state:Mark", sorts: [X] }
+            - { scope: "ep:Defend #2", sorts: [X] }
+    transitions:
+      - Mark -> Won: { expr: 'child_success("Shoot") || child_failure("Shooter")' }
+      - Idle -> Won:
+          condition: IsChildSuccess
+          in: { childName: { value: Shoot } }
+  Match:
+    master: true
+    entryPoints:
+      - { task: Defend, state: Go }
+    states:
+      Go: [Root]
+roleset:
+  roles:
+    R: { priorities: { Defend: 1.0 } }
+`;
+
+  it("follows renames into quantifier scopes", () => {
+    let project = parseAlicaYaml(GUARDED_YAML).project!;
+    project = renameState(project, "Root", "Mark", "Marking");
+    project = renameElementProjectWide(project, "task", "Defend", "Guard");
+    const out = serializeProjectToYaml(project);
+    expect(out).toMatch(/scope: "?state:Marking\b/);
+    expect(out).toMatch(/scope: "?ep:Guard #2\b/);
+    expect(
+      serializeProjectToYaml(deleteEntryPoint(project, "Root", 0))
+    ).toMatch(/scope: "?ep:Guard"?,/);
+  });
+
+  it("follows plan and behaviour renames into child outcome guards", () => {
+    let project = parseAlicaYaml(GUARDED_YAML).project!;
+    project = renameElementProjectWide(project, "plan", "Shoot", "Strike");
+    project = renameElementProjectWide(project, "behaviour", "Block", "Stop");
+    const out = serializeProjectToYaml(project);
+    expect(out).toContain(
+      'child_success("Strike") || child_failure("Shooter")'
+    );
+    expect(out).toContain("child_success('Stop')");
+    expect(out).toContain("childName: {value: Strike}");
+  });
+
+  it("rejects extracting terminal states and quantified states", () => {
+    const football = parseAlicaYaml(FOOTBALL_YAML).project!;
+    expect(
+      extractStatesToSubplan(
+        football,
+        "Shoot",
+        Object.keys(football.plans["Shoot"]!.states),
+        "Sub",
+        "Attack"
+      )
+    ).toBe(football);
+    const guarded = parseAlicaYaml(
+      GUARDED_YAML.replace(
+        /- Mark -> Won: .*/,
+        '- Mark -> Won: { expr: "true" }'
+      )
+    ).project!;
+    expect(
+      extractStatesToSubplan(guarded, "Root", ["Mark"], "Sub", "Defend")
+    ).toBe(guarded);
+  });
+
+  it("checks inline expression and inherited blackboards as alicaplan does", () => {
+    const module = (transition: string, inherit = false) =>
+      parseAlicaYaml(`
+task_repository:
+  tasks: [Play]
+behaviours:
+  Move:
+    library: demo
+    blackboard: { v: double }
+plans:
+  Root:
+    master: true
+    inheritBlackboard: ${inherit}
+    blackboard: { gx: double }
+    entryPoints:
+      - { task: Play, state: A }
+    states:
+      A:
+        - Move:
+            in: { v: ${inherit ? "elsewhere" : "gx"} }
+      B: []
+    transitions:
+      - A -> B: ${transition}
+roleset:
+  roles:
+    R: { priorities: { Play: 1.0 } }
+`).project!;
+    const inferred = module('{ expr: "abs(x) > 1.0", in: { x: gx } }');
+    expect(codes(inferred)).toEqual([]);
+    const flow = (project: typeof inferred) => [
+      ...buildPlanDataFlow(project, "Root").wires.map((w) => w.mismatch),
+      ...traceKeyAcrossHierarchy(project, "Root", "gx").map(
+        (h) => h.typeMismatch
+      ),
+    ];
+    expect(flow(inferred)).toEqual([false, false, false, false]);
+
+    const missing = module('{ expr: "abs(x) > 1.0", in: { x: nope } }');
+    expect(codes(missing)).toEqual(["unknown-parent-key"]);
+
+    const inherited = module('{ expr: "true" }', true);
+    expect(codes(inherited)).toEqual([]);
+    expect(flow(inherited)).toEqual([false]);
+  });
+
+  it("reports the compile errors that graph edits can create", () => {
+    const football = parseAlicaYaml(FOOTBALL_YAML).project!;
+    expect(codes(football)).toEqual([]);
+    const ep = { task: "Keep", min: 0, max: 1 };
+    expect(
+      codes(
+        addTransition(football, "Keeper", {
+          from: "Cleared",
+          to: "Guard",
+          expr: "true",
+          in: {},
+          out: {},
+        })
+      )
+    ).toEqual(["terminal-has-transitions"]);
+    expect(codes(deleteEntryPoint(football, "Keeper", 0))).toEqual([
+      "entry-point",
+    ]);
+    for (const state of ["Guard", "Cleared"]) {
+      expect(
+        codes(addEntryPoint(football, "Keeper", { ...ep, state }))
+      ).toEqual(["entry-point"]);
+    }
+  });
+
+  it("qualifies a child reference only when its name is ambiguous", () => {
+    const { project } = parseAlicaYaml(
+      "behaviours: { Shoot: {}, Block: {} }\nplans: { Shoot: { states: {} } }\n"
+    );
+    expect(childRefFor(project!, "behaviour", "Shoot")).toBe("Shoot.beh");
+    expect(childRefFor(project!, "plan", "Shoot")).toBe("Shoot.pml");
+    expect(childRefFor(project!, "behaviour", "Block")).toBe("Block");
   });
 });

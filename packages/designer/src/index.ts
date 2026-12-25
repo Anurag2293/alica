@@ -72,6 +72,7 @@ export {
   extractStatesToSubplan,
   moveEntryPointNode,
   moveStateNode,
+  childRefFor,
   removeChildFromState,
   renameElementProjectWide,
   renameState,

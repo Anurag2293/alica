@@ -27,6 +27,7 @@ import {
   addState,
   addTransition,
   autoArrangePlan,
+  childRefFor,
   deleteBlackboardKey,
   deleteEntryPoint,
   deleteState,
@@ -101,7 +102,9 @@ export function PlanDesigner({
   rawLayoutYamlRef.current = rawLayoutYaml;
   const projectRef = useRef<AlicaProject | null>(project);
   projectRef.current = project;
-  const dragStartRef = useRef<HistoryEntry | null>(null);
+  const dragStartRef = useRef<
+    (HistoryEntry & { layout: AlicaProject["layout"] | undefined }) | null
+  >(null);
 
   // Sync external `yaml` and/or `layoutYaml` prop updates atomically in one effect
   // so reloading both props in the same render never restores the previous source.
@@ -123,6 +126,9 @@ export function PlanDesigner({
     // the newly loaded module.
     dragStartRef.current = null;
     setReloadToken((n) => n + 1);
+    // The history belongs to the previous source, even if the new one has errors.
+    setUndoStack([]);
+    setRedoStack([]);
 
     if (nextYamlDiffers) {
       const effectiveLayoutText = nextLayoutDiffers
@@ -145,8 +151,6 @@ export function PlanDesigner({
           projectRef.current = nextProj;
           return nextProj;
         });
-        setUndoStack([]);
-        setRedoStack([]);
       }
     } else if (nextLayoutDiffers) {
       setRawLayoutYaml(nextLayoutText);
@@ -160,8 +164,6 @@ export function PlanDesigner({
           projectRef.current = updated;
           return updated;
         });
-        setUndoStack([]);
-        setRedoStack([]);
       }
     }
   }, [yaml, layoutYaml]);
@@ -211,6 +213,10 @@ export function PlanDesigner({
 
   const activePlan = ownGet(project?.plans, activePlanName) ?? null;
 
+  const layoutError = useMemo(
+    () => (rawLayoutYaml ? parseLayoutYaml(rawLayoutYaml).error : null),
+    [rawLayoutYaml]
+  );
   const clientFindings = useMemo(
     () => (project ? checkProjectClient(project) : []),
     [project]
@@ -220,9 +226,16 @@ export function PlanDesigner({
     if (parseError) {
       list.push({ severity: "error", code: "yaml-parse", message: parseError });
     }
+    if (layoutError) {
+      list.push({
+        severity: "error",
+        code: "layout-parse",
+        message: `The layout file cannot be read, so positions are locked and the file is left as it is: ${layoutError}`,
+      });
+    }
     list.push(...clientFindings, ...externalFindings);
     return list;
-  }, [parseError, clientFindings, externalFindings]);
+  }, [parseError, layoutError, clientFindings, externalFindings]);
 
   const restoreHistoryEntry = useCallback(
     (entry: HistoryEntry) => {
@@ -317,6 +330,7 @@ export function PlanDesigner({
     dragStartRef.current = {
       yaml: rawYamlRef.current,
       layoutYaml: rawLayoutYamlRef.current,
+      layout: projectRef.current?.layout,
     };
   }, [canMutateGraph]);
 
@@ -324,12 +338,16 @@ export function PlanDesigner({
     const start = dragStartRef.current;
     dragStartRef.current = null;
     if (!start || !canMutateGraph || !projectRef.current) return;
+    if (projectRef.current.layout === start.layout) return;
     const nextLayoutYaml = serializeLayoutYaml(
       projectRef.current.layout,
       start.layoutYaml || undefined
     );
     if (nextLayoutYaml === start.layoutYaml) return;
-    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), start]);
+    setUndoStack((prev) => [
+      ...prev.slice(-(MAX_HISTORY - 1)),
+      { yaml: start.yaml, layoutYaml: start.layoutYaml },
+    ]);
     setRedoStack([]);
     setRawLayoutYaml(nextLayoutYaml);
     onChangeLayoutYaml?.(nextLayoutYaml);
@@ -463,6 +481,15 @@ export function PlanDesigner({
       ? activePlan.entryPoints[selection.index] ?? null
       : null;
 
+  // A state can start one entry point at most, and a terminal state none.
+  const initialStateChoices = Object.values(activePlan?.states ?? {})
+    .filter(
+      (st) =>
+        !st.terminal &&
+        !activePlan?.entryPoints.some((ep) => ep.state === st.name)
+    )
+    .map((st) => st.name);
+
   const crumbs =
     breadcrumb.length > 0 ? breadcrumb : activePlanName ? [activePlanName] : [];
 
@@ -543,7 +570,7 @@ export function PlanDesigner({
               <button
                 type="button"
                 className="ad-btn"
-                disabled={!canMutateGraph}
+                disabled={!canMutateGraph || layoutError !== null}
                 onClick={() =>
                   commitLayout(autoArrangePlan(project, activePlan.name))
                 }
@@ -574,7 +601,7 @@ export function PlanDesigner({
       {parseError && tab !== "yaml" ? (
         <div className="ad-parse-banner" role="alert">
           Visual editing paused while YAML has a parse error ({parseError}). Fix
-          it in the YAML tab or click Undo.
+          it in the YAML tab{undoStack.length > 0 ? " or click Undo" : ""}.
         </div>
       ) : null}
 
@@ -625,7 +652,7 @@ export function PlanDesigner({
                                   project,
                                   activePlan.name,
                                   selectedState.name,
-                                  bName
+                                  childRefFor(project, "behaviour", bName)
                                 )
                               )
                             }
@@ -669,7 +696,7 @@ export function PlanDesigner({
                                 project,
                                 activePlan.name,
                                 selectedState.name,
-                                pName
+                                childRefFor(project, "plan", pName)
                               )
                             )
                           }
@@ -729,7 +756,7 @@ export function PlanDesigner({
               selection={selection}
               readOnly={!canMutateGraph}
               snapToGrid={snapToGrid}
-              lockLayout={lockLayout}
+              lockLayout={lockLayout || layoutError !== null}
               liveAgents={liveAgents}
               onSelect={setSelection}
               onOpenPlan={(name) => openPlan(name)}
@@ -881,7 +908,7 @@ export function PlanDesigner({
                 )}
               </div>
 
-              {canMutateGraph ? (
+              {canMutateGraph && !selectedState.terminal ? (
                 <div className="ad-insp-group">
                   <div className="ad-lib-label">
                     Add transition from {selectedState.name}
@@ -1215,7 +1242,7 @@ export function PlanDesigner({
                       onChange={(e) => setNewEpState(e.target.value)}
                     >
                       <option value="">Initial state…</option>
-                      {Object.keys(activePlan.states).map((s) => (
+                      {initialStateChoices.map((s) => (
                         <option key={s} value={s}>
                           {s}
                         </option>
@@ -1224,7 +1251,10 @@ export function PlanDesigner({
                     <button
                       type="button"
                       className="ad-btn"
-                      disabled={!newEpTask.trim() || !newEpState}
+                      disabled={
+                        !newEpTask.trim() ||
+                        !initialStateChoices.includes(newEpState)
+                      }
                       onClick={() => {
                         commitProject(
                           addEntryPoint(project, activePlan.name, {

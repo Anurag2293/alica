@@ -14,6 +14,8 @@ import {
   type Point2D,
   dict,
   getElementBlackboards,
+  keyTypeOn,
+  keyTypesFit,
   ownGet,
   ownSet,
   resolveElementTarget,
@@ -81,38 +83,19 @@ function childHasMappingError(
   ) {
     return true;
   }
-  for (const [childKey, mapping] of Object.entries(inMap)) {
-    const parentDef =
+  const inputsFit = Object.entries(inMap).every(([childKey, mapping]) => {
+    const from =
       mapping.kind === "key" && mapping.key
-        ? ownGet(plan.blackboard, mapping.key)
-        : undefined;
-    if (mapping.kind === "key" && mapping.key && !parentDef) return true;
-    for (const { blackboard: childBb } of childBoards) {
-      const targetDef = ownGet(childBb, childKey);
-      if (!targetDef) return true;
-      if (
-        parentDef &&
-        targetDef.type !== "std::any" &&
-        parentDef.type !== targetDef.type
-      ) {
-        return true;
-      }
-    }
-  }
-  for (const [parentKey, childKey] of Object.entries(outMap)) {
-    const parentDef = ownGet(plan.blackboard, parentKey);
-    if (!parentDef) return true;
-    for (const { blackboard: childBb } of childBoards) {
-      const targetDef = ownGet(childBb, childKey);
-      if (
-        !targetDef ||
-        (parentDef.type !== "std::any" && parentDef.type !== targetDef.type)
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
+        ? keyTypeOn(plan, mapping.key)
+        : null;
+    return childBoards.every((b) => keyTypesFit(from, keyTypeOn(b, childKey)));
+  });
+  const outputsFit = Object.entries(outMap).every(([parentKey, childKey]) =>
+    childBoards.every((b) =>
+      keyTypesFit(keyTypeOn(b, childKey), keyTypeOn(plan, parentKey))
+    )
+  );
+  return !inputsFit || !outputsFit;
 }
 
 export function PlanCanvas({

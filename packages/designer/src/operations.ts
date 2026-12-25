@@ -8,12 +8,14 @@ import {
   isPair,
   isScalar,
   isSeq,
+  visit,
 } from "yaml";
 
 import {
   ALICA_INT_MAX,
   type AlicaProject,
   type BlackboardKeyDef,
+  type ElementKind,
   type EntryPointDef,
   type KeyMappingValue,
   type PlanDef,
@@ -38,6 +40,7 @@ import {
   rewriteElementRef,
   rewriteNestedRef,
   scalarString,
+  stringifyYamlDoc,
   transitionLabel,
   yamlMapDelete,
   yamlMapEntries,
@@ -45,7 +48,6 @@ import {
   yamlMapHas,
   yamlMapRenameKey,
   yamlMapSet,
-  yamlStringifyOptionsFor,
 } from "./model.js";
 
 function cloneLayout(
@@ -121,7 +123,7 @@ function mutateYamlProject(
   const res = mutate(doc, root);
   if (res === false) return project;
 
-  const nextYaml = doc.toString(yamlStringifyOptionsFor(project.sourceYaml));
+  const nextYaml = stringifyYamlDoc(doc, project.sourceYaml);
   const parsed = parseAlicaYaml(nextYaml);
   if (!parsed.project) return project;
 
@@ -327,6 +329,88 @@ function rewritePlanSyncLabels(
   return oldToNew;
 }
 
+/** Quantifier maps of every condition object in a plan or transition. */
+function readQuantifiers(node: YAMLMap): YAMLMap[] {
+  const out: YAMLMap[] = [];
+  visit(node, {
+    Pair(_key, pair) {
+      if (scalarString(pair.key) === "quantifiers" && isSeq(pair.value)) {
+        out.push(...pair.value.items.filter((q): q is YAMLMap => isMap(q)));
+      }
+    },
+  });
+  return out;
+}
+
+/** Point quantifier scopes such as `state:Mark` or `ep:Defend` at renamed elements. */
+function renameQuantifierScopes(
+  doc: Document,
+  planMap: YAMLMap,
+  renames: Map<string, string>
+): void {
+  for (const quantifier of readQuantifiers(planMap)) {
+    const next = renames.get(
+      scalarString(yamlMapGet(quantifier, "scope")) ?? ""
+    );
+    if (next !== undefined) yamlMapSet(doc, quantifier, "scope", next);
+  }
+}
+
+function readAstEntryPointKeys(planMap: YAMLMap): string[] {
+  const eps = yamlMapGet(planMap, "entryPoints");
+  if (!isSeq(eps)) return [];
+  const tasks = eps.items
+    .filter((ep) => isMap(ep))
+    .map((ep) => scalarString(yamlMapGet(ep as YAMLMap, "task")) || "ep");
+  return dupKeys(tasks, " #");
+}
+
+/**
+ * Follow a renamed plan or behaviour in the guards that name a running child:
+ * `child_success("X")`, `child_failure("X")` and the library's IsChildSuccess/Failure.
+ */
+function renameChildOutcomeGuards(
+  project: AlicaProject,
+  doc: Document,
+  root: YAMLMap,
+  oldName: string,
+  newName: string
+): void {
+  for (const section of ["plans", "condition_repository"]) {
+    const node = yamlMapGet(root, section);
+    if (!isMap(node)) continue;
+    visit(node, {
+      Scalar(_key, scalar) {
+        if (typeof scalar.value !== "string") return;
+        scalar.value = scalar.value.replace(
+          /\b(child_(?:success|failure)\s*\(\s*)(["'])(.*?)\2/g,
+          (match, call: string, quote: string, name: string) =>
+            name === oldName ? `${call}${quote}${newName}${quote}` : match
+        );
+      },
+    });
+  }
+  const plansMap = yamlMapGet(root, "plans");
+  if (!isMap(plansMap)) return;
+  for (const [, planMap] of yamlMapEntries(plansMap)) {
+    if (!isMap(planMap)) continue;
+    for (const { pair } of readAstTransitions(planMap)) {
+      if (!isMap(pair.value)) continue;
+      const ref = scalarString(yamlMapGet(pair.value, "condition")) ?? "";
+      const name = resolveCondition(project, ref)?.name ?? "";
+      const inMap = yamlMapGet(pair.value, "in");
+      if (!/^IsChild(Success|Failure)$/.test(name) || !isMap(inMap)) continue;
+      const source = yamlMapGet(inMap, "childName");
+      if (
+        isMap(source) &&
+        scalarString(yamlMapGet(source, "value")) === oldName
+      ) {
+        yamlMapSet(doc, source, "value", newName);
+      }
+    }
+  }
+}
+
 function ensureTaskInAst(doc: Document, root: YAMLMap, taskName: string): void {
   const taskRepo = ensureYamlMap(doc, root, "task_repository");
   const tasksNode = yamlMapGet(taskRepo, "tasks");
@@ -354,13 +438,9 @@ function buildMappingNode(mapping: KeyMappingValue): Scalar | YAMLMap {
   if (mapping.kind === "key") {
     return new Scalar(mapping.key ?? "");
   }
-  const val = mapping.value ?? "";
-  if (typeof val === "string") {
-    const m = new YAMLMap();
-    m.items.push(new Pair(new Scalar("value"), new Scalar(val)));
-    return m;
-  }
-  return new Scalar(val);
+  const m = new YAMLMap();
+  m.items.push(new Pair(new Scalar("value"), new Scalar(mapping.value ?? "")));
+  return m;
 }
 
 function getStateChildrenSeq(
@@ -481,6 +561,10 @@ export function autoArrangePlan(
   });
 }
 
+function samePoint(a: Point2D | undefined, b: Point2D): boolean {
+  return a !== undefined && a.x === b.x && a.y === b.y;
+}
+
 export function moveStateNode(
   project: AlicaProject,
   planName: string,
@@ -489,6 +573,9 @@ export function moveStateNode(
 ): AlicaProject {
   const plan = ownGet(project.plans, planName);
   if (!plan || !ownHas(plan.states, stateName)) return project;
+  const at = (ownGet(project.layout, planName) ?? computeAutoLayout(plan))
+    .states;
+  if (samePoint(ownGet(at, stateName), pos)) return project;
   return withUpdatedLayout(project, (layout) => {
     let planLayout = ownGet(layout, planName);
     if (!planLayout) {
@@ -507,6 +594,9 @@ export function moveEntryPointNode(
 ): AlicaProject {
   const plan = ownGet(project.plans, planName);
   if (!plan) return project;
+  const at = (ownGet(project.layout, planName) ?? computeAutoLayout(plan))
+    .entryPoints;
+  if (samePoint(ownGet(at, epKey), pos)) return project;
   return withUpdatedLayout(project, (layout) => {
     let planLayout = ownGet(layout, planName);
     if (!planLayout) {
@@ -630,6 +720,12 @@ export function renameState(
           }
         }
       }
+
+      renameQuantifierScopes(
+        doc,
+        planMap,
+        new Map([[`state:${oldName}`, `state:${trimmed}`]])
+      );
 
       const trs = readAstTransitions(planMap);
       for (const tr of trs) {
@@ -965,7 +1061,7 @@ export function deleteEntryPoint(
 
   return mutateYamlProject(
     project,
-    (_doc, root) => {
+    (doc, root) => {
       const planMap = getPlanMap(root, planName);
       if (!planMap) return false;
       const epsNode = yamlMapGet(planMap, "entryPoints");
@@ -977,6 +1073,17 @@ export function deleteEntryPoint(
       });
       if (seqIdx === -1) return false;
       epsNode.items.splice(seqIdx, 1);
+      const kept = oldKeys.filter((_, i) => i !== index);
+      renameQuantifierScopes(
+        doc,
+        planMap,
+        new Map(
+          readAstEntryPointKeys(planMap).map((key, i) => [
+            `ep:${kept[i]}`,
+            `ep:${key}`,
+          ])
+        )
+      );
       return true;
     },
     (layout, nextProject) => {
@@ -1204,8 +1311,7 @@ export function updateRolePriority(
     if (!isMap(rsNode)) return false;
     const rolesNode = yamlMapGet(rsNode, "roles");
     if (!isMap(rolesNode)) return false;
-    const roleNode = yamlMapGet(rolesNode, roleName);
-    if (!isMap(roleNode)) return false;
+    const roleNode = ensureYamlMap(doc, rolesNode, roleName);
     const priosMap = ensureYamlMap(doc, roleNode, "priorities");
     // Match alicaplan's last-entry-wins rule: update the final matching key and
     // collapse any earlier shadowed duplicates for the same task.
@@ -1279,13 +1385,33 @@ function rewriteConditionField(
 }
 
 /** Children are referenced by bare name, so a name shared across kinds is ambiguous. */
+function elementNameCount(project: AlicaProject, name: string): number {
+  return [
+    project.plans,
+    project.behaviours,
+    project.plantypes,
+    project.placeholders,
+  ].filter((elements) => ownHas(elements, name)).length;
+}
+
 function isElementNameTaken(project: AlicaProject, name: string): boolean {
-  return (
-    ownHas(project.plans, name) ||
-    ownHas(project.behaviours, name) ||
-    ownHas(project.plantypes, name) ||
-    ownHas(project.placeholders, name)
-  );
+  return elementNameCount(project, name) > 0;
+}
+
+/** Reference to an element, with its extension when the bare name is ambiguous. */
+export function childRefFor(
+  project: AlicaProject,
+  kind: Exclude<ElementKind, "unknown">,
+  name: string
+): string {
+  if (elementNameCount(project, name) <= 1) return name;
+  const ext = {
+    plan: ".pml",
+    behaviour: ".beh",
+    plantype: ".pty",
+    placeholder: ".plh",
+  }[kind];
+  return `${name}${ext}`;
 }
 
 export function renameElementProjectWide(
@@ -1302,10 +1428,13 @@ export function renameElementProjectWide(
       return project;
     return mutateYamlProject(
       project,
-      (_doc, root) => {
+      (doc, root) => {
         const plansMap = yamlMapGet(root, "plans");
         if (!isMap(plansMap) || !yamlMapRenameKey(plansMap, oldName, trimmed))
           return false;
+        if (!ownHas(project.behaviours, oldName)) {
+          renameChildOutcomeGuards(project, doc, root, oldName, trimmed);
+        }
 
         for (const [, pVal] of yamlMapEntries(plansMap)) {
           if (!isMap(pVal)) continue;
@@ -1377,10 +1506,13 @@ export function renameElementProjectWide(
       isElementNameTaken(project, trimmed)
     )
       return project;
-    return mutateYamlProject(project, (_doc, root) => {
+    return mutateYamlProject(project, (doc, root) => {
       const behsMap = yamlMapGet(root, "behaviours");
       if (!isMap(behsMap) || !yamlMapRenameKey(behsMap, oldName, trimmed))
         return false;
+      if (!ownHas(project.plans, oldName)) {
+        renameChildOutcomeGuards(project, doc, root, oldName, trimmed);
+      }
 
       const plansMap = yamlMapGet(root, "plans");
       if (isMap(plansMap)) {
@@ -1444,6 +1576,7 @@ export function renameElementProjectWide(
           for (const [, pVal] of yamlMapEntries(plansMap)) {
             if (!isMap(pVal)) continue;
             const epsNode = yamlMapGet(pVal, "entryPoints");
+            const oldEpKeys = readAstEntryPointKeys(pVal);
             if (isSeq(epsNode)) {
               for (const epItem of epsNode.items) {
                 if (!isMap(epItem)) continue;
@@ -1461,6 +1594,14 @@ export function renameElementProjectWide(
                 }
               }
             }
+            const newEpKeys = readAstEntryPointKeys(pVal);
+            renameQuantifierScopes(
+              doc,
+              pVal,
+              new Map(
+                oldEpKeys.map((k, i) => [`ep:${k}`, `ep:${newEpKeys[i]}`])
+              )
+            );
           }
         }
 
@@ -1676,6 +1817,13 @@ export function extractStatesToSubplan(
   const selected = new Set(stateNames.filter((s) => ownHas(parent.states, s)));
   if (selected.size === 0) return project;
 
+  // The parent would lose the terminal states that let it succeed or fail.
+  if (Array.from(selected).some((s) => ownGet(parent.states, s)?.terminal)) {
+    return project;
+  }
+  // Inherited keys are not declared, so they cannot be forwarded to the subplan.
+  if (parent.inheritBlackboard) return project;
+
   // Reject collision with an unselected parent state of the same name.
   if (ownHas(parent.states, subName) && !selected.has(subName)) {
     return project;
@@ -1815,6 +1963,20 @@ export function extractStatesToSubplan(
 
       const syncSnap = snapshotPlanSyncs(parentMap);
       const parentTrs = readAstTransitions(parentMap);
+
+      // Quantifier scopes name elements of their own plan, so they cannot cross the cut.
+      const crossesCut =
+        readQuantifiers(parentMap).some((q) => {
+          const scope = scalarString(yamlMapGet(q, "scope")) ?? "";
+          return scope.startsWith("state:") && selected.has(scope.slice(6));
+        }) ||
+        parentTrs.some(
+          (tr) =>
+            selected.has(tr.from) &&
+            selected.has(tr.to) &&
+            readQuantifiers(tr.item).length > 0
+        );
+      if (crossesCut) return false;
 
       // Move selected state AST pairs into the new subplan's states map.
       const subStatesMap = new YAMLMap();

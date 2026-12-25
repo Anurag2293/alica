@@ -484,4 +484,59 @@ roleset:
       .map((o) => (o as HTMLOptionElement).value);
     expect(offered).toEqual(["double", "int64", "bool", "std::string"]);
   });
+
+  it("reports an unreadable layout file and never overwrites it", () => {
+    const onChangeYaml = vi.fn();
+    const onChangeLayoutYaml = vi.fn();
+    render(
+      <PlanDesigner
+        yaml={SAMPLE_YAML}
+        layoutYaml={
+          "Match:\n  states:\n    Playing: [1, 2]\n    Playing: [3, 4]\n"
+        }
+        onChangeYaml={onChangeYaml}
+        onChangeLayoutYaml={onChangeLayoutYaml}
+      />
+    );
+    expect(screen.getByText("layout-parse")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("State name"), {
+      target: { value: "Added" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(onChangeYaml).toHaveBeenCalledTimes(1);
+    expect(onChangeLayoutYaml).not.toHaveBeenCalled();
+  });
+
+  it("drops the history when the host reloads a module that does not parse", () => {
+    const { rerender } = render(<PlanDesigner yaml={SAMPLE_YAML} />);
+    fireEvent.change(screen.getByPlaceholderText("State name"), {
+      target: { value: "Added" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    const undo = () =>
+      screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement;
+    expect(undo().disabled).toBe(false);
+    rerender(<PlanDesigner yaml={"plans: ["} />);
+    expect(undo().disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).not.toContain("Undo");
+  });
+
+  it("does not save anything when a state is clicked without moving it", () => {
+    const onChangeLayoutYaml = vi.fn();
+    render(
+      <PlanDesigner
+        yaml={SAMPLE_YAML}
+        layoutYaml={"Match: { states: { Playing: [300.5, 100] } }\n"}
+        onChangeLayoutYaml={onChangeLayoutYaml}
+      />
+    );
+    const canvas = screen.getByRole("img", { name: "Plan canvas for Match" });
+    pointer(within(canvas).getByText("Playing"), "pointerdown", 300, 100);
+    pointer(canvas, "pointerup", 300, 100);
+    expect(onChangeLayoutYaml).not.toHaveBeenCalled();
+    expect(
+      (screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+  });
 });

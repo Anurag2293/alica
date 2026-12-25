@@ -1,11 +1,13 @@
 import {
   type AlicaProject,
   type BlackboardKeyDef,
-  dict,
+  type KeyBoard,
   getElementBlackboard,
   getElementBlackboards,
+  getTransitionBoard,
+  keyTypeOn,
+  keyTypesFit,
   ownGet,
-  ownHas,
   resolveCondition,
   resolveElementTarget,
 } from "./model.js";
@@ -92,7 +94,7 @@ export function buildPlanDataFlow(
 
       const checkTargetBoards = (
         childKey: string,
-        expectedType: string | undefined,
+        expectedType: string | null | undefined,
         direction: "in" | "out"
       ): { targetType?: string; reason?: string; mismatch: boolean } => {
         if (childBoards.length === 0) {
@@ -102,31 +104,25 @@ export function buildPlanDataFlow(
           };
         }
         let seenType: string | undefined;
-        for (const { name: tName, blackboard: bb } of childBoards) {
-          const def = ownGet(bb, childKey);
-          if (!def) {
+        for (const board of childBoards) {
+          const type = keyTypeOn(board, childKey);
+          if (type === undefined) {
             return {
               targetType: seenType,
               mismatch: true,
-              reason: `Unknown key '${tName}.${childKey}'`,
+              reason: `Unknown key '${board.name}.${childKey}'`,
             };
           }
-          if (seenType === undefined) seenType = def.type;
-          if (expectedType !== undefined) {
-            const compatible =
-              direction === "in"
-                ? def.type === "std::any" || expectedType === def.type
-                : expectedType === "std::any" || expectedType === def.type;
-            if (!compatible) {
-              return {
-                targetType: def.type,
-                mismatch: true,
-                reason:
-                  direction === "in"
-                    ? `${expectedType} ≠ ${def.type}`
-                    : `${def.type} ≠ ${expectedType}`,
-              };
-            }
+          seenType ??= type ?? undefined;
+          if (expectedType === undefined) continue;
+          const [from, to] =
+            direction === "in" ? [expectedType, type] : [type, expectedType];
+          if (!keyTypesFit(from, to)) {
+            return {
+              targetType: type ?? undefined,
+              mismatch: true,
+              reason: `${from} ≠ ${to}`,
+            };
           }
         }
         return { targetType: seenType, mismatch: false };
@@ -148,11 +144,13 @@ export function buildPlanDataFlow(
           });
         } else if (mapping.key) {
           const parentDef = ownGet(plan.blackboard, mapping.key);
-          const checked = checkTargetBoards(childKey, parentDef?.type, "in");
-          const mismatch = !parentDef || checked.mismatch;
-          const reason = !parentDef
-            ? `Missing plan key '${mapping.key}'`
-            : checked.reason;
+          const parentType = keyTypeOn(plan, mapping.key);
+          const checked = checkTargetBoards(childKey, parentType, "in");
+          const mismatch = parentType === undefined || checked.mismatch;
+          const reason =
+            parentType === undefined
+              ? `Missing plan key '${mapping.key}'`
+              : checked.reason;
           wires.push({
             id: `w_${wireSeq++}`,
             direction: "in",
@@ -169,11 +167,13 @@ export function buildPlanDataFlow(
 
       for (const [parentKey, childKey] of Object.entries(child.out)) {
         const parentDef = ownGet(plan.blackboard, parentKey);
-        const checked = checkTargetBoards(childKey, parentDef?.type, "out");
-        const mismatch = !parentDef || checked.mismatch;
-        const reason = !parentDef
-          ? `Missing plan key '${parentKey}'`
-          : checked.reason;
+        const parentType = keyTypeOn(plan, parentKey);
+        const checked = checkTargetBoards(childKey, parentType, "out");
+        const mismatch = parentType === undefined || checked.mismatch;
+        const reason =
+          parentType === undefined
+            ? `Missing plan key '${parentKey}'`
+            : checked.reason;
         wires.push({
           id: `w_${wireSeq++}`,
           direction: "out",
@@ -190,12 +190,8 @@ export function buildPlanDataFlow(
   }
 
   for (const tr of plan.transitions) {
-    const resolvedCond = tr.condition
-      ? resolveCondition(project, tr.condition)
-      : undefined;
-    const condBb = tr.condition
-      ? resolvedCond?.blackboard ?? dict()
-      : tr.blackboard ?? dict();
+    const condBoard = getTransitionBoard(project, plan, tr);
+    const condBb = condBoard.blackboard;
     const hasMappings =
       Object.keys(tr.in).length > 0 || Object.keys(tr.out).length > 0;
     if (!hasMappings && Object.keys(condBb).length === 0) continue;
@@ -225,16 +221,16 @@ export function buildPlanDataFlow(
         });
       } else if (mapping.key) {
         const parentDef = ownGet(plan.blackboard, mapping.key);
-        const typesDiffer =
-          targetDef?.type !== "std::any" && parentDef?.type !== targetDef?.type;
-        const mismatch = !parentDef || !targetDef || typesDiffer;
-        const reason = !parentDef
-          ? `Missing plan key '${mapping.key}'`
-          : !targetDef
-          ? `Unknown condition key '${condKey}'`
-          : typesDiffer
-          ? `${parentDef.type} ≠ ${targetDef.type}`
-          : undefined;
+        const parentType = keyTypeOn(plan, mapping.key);
+        const mismatch = !keyTypesFit(parentType, targetDef?.type);
+        const reason =
+          parentType === undefined
+            ? `Missing plan key '${mapping.key}'`
+            : !targetDef
+            ? `Unknown condition key '${condKey}'`
+            : mismatch
+            ? `${parentType} ≠ ${targetDef.type}`
+            : undefined;
         wires.push({
           id: `w_${wireSeq++}`,
           direction: "in",
@@ -274,7 +270,13 @@ export function traceKeyAcrossHierarchy(
     const cur = downQueue.shift()!;
     const plan = ownGet(project.plans, cur.planName);
     if (!plan) continue;
-    const parentType = ownGet(plan.blackboard, cur.keyName)?.type;
+    const parentType = keyTypeOn(plan, cur.keyName);
+    const fits = (board: KeyBoard, key: string, flow: "in" | "out") => {
+      const type = keyTypeOn(board, key);
+      return flow === "in"
+        ? keyTypesFit(parentType, type)
+        : keyTypesFit(type, parentType);
+    };
 
     const pushDownTarget = (
       childRef: string,
@@ -283,19 +285,9 @@ export function traceKeyAcrossHierarchy(
     ) => {
       const target = resolveElementTarget(project, childRef);
       const childBoards = getElementBlackboards(project, childRef);
-      const childBb = getElementBlackboard(project, childRef);
-      const targetType = ownGet(childBb, childKey)?.type;
       const anyBoardMismatch =
         childBoards.length === 0 ||
-        childBoards.some(({ blackboard: bb }) => {
-          const def = ownGet(bb, childKey);
-          if (!def || !parentType) return true;
-          const compatible =
-            flow === "in"
-              ? def.type === "std::any" || parentType === def.type
-              : parentType === "std::any" || parentType === def.type;
-          return !compatible;
-        });
+        childBoards.some((board) => !fits(board, childKey, flow));
       hops.push({
         direction: "down",
         fromPlan: cur.planName,
@@ -324,8 +316,8 @@ export function traceKeyAcrossHierarchy(
           const candTarget = resolveElementTarget(project, candRef);
           if (candTarget.kind !== "plan") continue;
           const candPlan = ownGet(project.plans, candTarget.name);
-          if (!candPlan || !ownHas(candPlan.blackboard, childKey)) continue;
-          const candType = ownGet(candPlan.blackboard, childKey)?.type;
+          if (!candPlan || keyTypeOn(candPlan, childKey) === undefined)
+            continue;
           hops.push({
             direction: "down",
             fromPlan: target.name,
@@ -334,12 +326,7 @@ export function traceKeyAcrossHierarchy(
             toName: candTarget.name,
             toKey: childKey,
             flow,
-            typeMismatch:
-              !parentType ||
-              !candType ||
-              !(flow === "in"
-                ? candType === "std::any" || parentType === candType
-                : parentType === "std::any" || parentType === candType),
+            typeMismatch: !fits(candPlan, childKey, flow),
             depth: cur.depth + 2,
           });
           const nextToken = `${candTarget.name}\0${childKey}`;
@@ -374,12 +361,9 @@ export function traceKeyAcrossHierarchy(
       const resolvedCond = tr.condition
         ? resolveCondition(project, tr.condition)
         : undefined;
-      const condBb = tr.condition
-        ? resolvedCond?.blackboard ?? dict()
-        : tr.blackboard ?? dict();
+      const condBoard = getTransitionBoard(project, plan, tr);
       for (const [condKey, mapping] of Object.entries(tr.in)) {
         if (mapping.kind === "key" && mapping.key === cur.keyName) {
-          const targetType = ownGet(condBb, condKey)?.type;
           hops.push({
             direction: "down",
             fromPlan: cur.planName,
@@ -389,10 +373,7 @@ export function traceKeyAcrossHierarchy(
               resolvedCond?.name ?? tr.condition ?? `${tr.from} -> ${tr.to}`,
             toKey: condKey,
             flow: "in",
-            typeMismatch:
-              !parentType ||
-              !targetType ||
-              (targetType !== "std::any" && parentType !== targetType),
+            typeMismatch: !fits(condBoard, condKey, "in"),
             depth: cur.depth + 1,
           });
         }
@@ -406,10 +387,10 @@ export function traceKeyAcrossHierarchy(
   ];
   while (upQueue.length > 0) {
     const cur = upQueue.shift()!;
-    const childType = ownGet(
-      ownGet(project.plans, cur.planName)?.blackboard,
+    const childType = keyTypeOn(
+      ownGet(project.plans, cur.planName),
       cur.keyName
-    )?.type;
+    );
 
     for (const parentPlan of Object.values(project.plans)) {
       for (const state of Object.values(parentPlan.states)) {
@@ -431,12 +412,11 @@ export function traceKeyAcrossHierarchy(
           }
 
           const recordUpHop = (parentKey: string, flow: "in" | "out") => {
-            const parentType = ownGet(parentPlan.blackboard, parentKey)?.type;
+            const parentType = keyTypeOn(parentPlan, parentKey);
             const compatible =
-              Boolean(parentType && childType) &&
-              (flow === "in"
-                ? childType === "std::any" || parentType === childType
-                : parentType === "std::any" || parentType === childType);
+              flow === "in"
+                ? keyTypesFit(parentType, childType)
+                : keyTypesFit(childType, parentType);
             if (viaPlantype !== null) {
               // PlanTypes carry no blackboard of their own: validate this candidate's
               // own key directly against the parent receiver using the same std::any rule.
@@ -448,7 +428,7 @@ export function traceKeyAcrossHierarchy(
                 toName: viaPlantype,
                 toKey: cur.keyName,
                 flow,
-                typeMismatch: !childType,
+                typeMismatch: childType === undefined,
                 depth: cur.depth + 1,
               });
               hops.push({

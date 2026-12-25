@@ -10,6 +10,7 @@ import {
   isScalar,
   isSeq,
   parseDocument,
+  visit,
 } from "yaml";
 
 export const ALICA_INT_MAX = 2147483647;
@@ -46,6 +47,39 @@ export function yamlStringifyOptionsFor(sourceYaml: string) {
   } as const;
 }
 
+/** Plain words that PyYAML, which alicaplan loads modules with, does not read as strings. */
+const PYYAML_NON_STRING_RE = new RegExp(
+  "^(?:" +
+    [
+      "yes|Yes|YES|no|No|NO|on|On|ON|off|Off|OFF",
+      "true|True|TRUE|false|False|FALSE|null|Null|NULL|~|=|<<",
+      "[-+]?0b[0-1_]+|[-+]?0x[0-9a-fA-F_]+|[-+]?[0-9][0-9_]*",
+      "[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\\.[0-9_]*)?",
+      "[-+]?[0-9][0-9_]*\\.[0-9_]*(?:[eE][-+][0-9]+)?",
+      "\\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?",
+      "[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN)",
+      "[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt \\t].*)?",
+    ].join("|") +
+    ")$"
+);
+
+/** Serialize an edited document, quoting new strings that alicaplan would misread. */
+export function stringifyYamlDoc(doc: Document, sourceYaml: string): string {
+  visit(doc, {
+    Scalar(_key, node) {
+      if (
+        typeof node.value === "string" &&
+        node.value !== node.source &&
+        (node.type === undefined || node.type === "PLAIN") &&
+        PYYAML_NON_STRING_RE.test(node.value)
+      ) {
+        node.type = "QUOTE_DOUBLE";
+      }
+    },
+  });
+  return doc.toString(yamlStringifyOptionsFor(sourceYaml));
+}
+
 export const TERMINAL_KEY_RE = /^(success|failure)(?:\.([2-9]|[1-9][0-9]+))?$/;
 
 export type BlackboardAccess = "input" | "output" | "protected";
@@ -77,6 +111,7 @@ export interface BehaviourDef {
   frequency: number;
   implementation: string;
   blackboard: Record<string, BlackboardKeyDef>;
+  inheritBlackboard?: boolean;
 }
 
 export interface PlanTypeDef {
@@ -150,6 +185,7 @@ export interface PlanDef {
   name: string;
   master: boolean;
   blackboard: Record<string, BlackboardKeyDef>;
+  inheritBlackboard?: boolean;
   entryPoints: EntryPointDef[];
   states: Record<string, StateDef>;
   transitions: TransitionDef[];
@@ -448,6 +484,10 @@ export function yamlMapSet(
   const nodeVal = isNode(value) ? value : doc.createNode(value);
   for (const item of map.items) {
     if (isPair(item) && scalarString(item.key) === key) {
+      if (isScalar(item.value) && isScalar(nodeVal)) {
+        nodeVal.comment ??= item.value.comment;
+        nodeVal.commentBefore ??= item.value.commentBefore;
+      }
       item.value = nodeVal;
       return;
     }
@@ -775,6 +815,9 @@ export function parseAlicaYaml(
         implementation:
           scalarString(yamlMapGet(specMap, "implementation")) ?? "",
         blackboard: parseBlackboardNode(yamlMapGet(specMap, "blackboard")),
+        ...(scalarBoolean(yamlMapGet(specMap, "inheritBlackboard"))
+          ? { inheritBlackboard: true }
+          : {}),
       });
     }
   }
@@ -998,6 +1041,9 @@ export function parseAlicaYaml(
         name,
         master: scalarBoolean(yamlMapGet(spec, "master")) === true,
         blackboard: parseBlackboardNode(yamlMapGet(spec, "blackboard")),
+        ...(scalarBoolean(yamlMapGet(spec, "inheritBlackboard"))
+          ? { inheritBlackboard: true }
+          : {}),
         entryPoints,
         states,
         transitions,
@@ -1121,6 +1167,40 @@ export function parseLayoutYaml(layoutYaml: string): {
   return { layout: out, error: null };
 }
 
+/** Write positions, leaving the text of every point that has not moved untouched. */
+function writePositions(
+  doc: Document,
+  planMap: YAMLMap,
+  section: "entryPoints" | "states",
+  points: Record<string, Point2D>
+): void {
+  if (Object.keys(points).length === 0 && !yamlMapHas(planMap, section)) return;
+  const map = ensureYamlMap(doc, planMap, section);
+  for (const [key] of yamlMapEntries(map)) {
+    if (!ownHas(points, key)) yamlMapDelete(map, key);
+  }
+  for (const [key, pt] of Object.entries(points)) {
+    const node = yamlMapGet(map, key);
+    const old = parsePointPair(node);
+    const x = Math.round(pt.x);
+    const y = Math.round(pt.y);
+    if (
+      old &&
+      ((old.x === pt.x && old.y === pt.y) || (old.x === x && old.y === y))
+    ) {
+      continue;
+    }
+    if (old && isSeq(node)) {
+      node.items = [new Scalar(x), new Scalar(y)];
+      continue;
+    }
+    const seq = new YAMLSeq();
+    seq.flow = true;
+    seq.items = [new Scalar(x), new Scalar(y)];
+    yamlMapSet(doc, map, key, seq);
+  }
+}
+
 export function serializeLayoutYaml(
   layout: Record<string, PlanLayout>,
   existingLayoutYaml?: string
@@ -1128,13 +1208,13 @@ export function serializeLayoutYaml(
   if (Object.keys(layout).length === 0 && !existingLayoutYaml?.trim()) {
     return "";
   }
-  const parsed = existingLayoutYaml
-    ? parseYamlDocStrict(existingLayoutYaml)
-    : null;
+  // Never replace a sidecar that cannot be read: its positions would be lost.
+  if (existingLayoutYaml && parseLayoutYaml(existingLayoutYaml).error) {
+    return existingLayoutYaml;
+  }
   const doc =
-    parsed?.doc && isMap(parsed.doc.contents)
-      ? parsed.doc
-      : new Document(new YAMLMap());
+    parseYamlDocStrict(existingLayoutYaml ?? "").doc ??
+    new Document(new YAMLMap());
   if (!isMap(doc.contents)) {
     doc.contents = new YAMLMap();
   }
@@ -1148,30 +1228,8 @@ export function serializeLayoutYaml(
 
   for (const [planName, planLayout] of Object.entries(layout)) {
     const planMap = ensureYamlMap(doc, root, planName);
-    const epMap = ensureYamlMap(doc, planMap, "entryPoints");
-    for (const [epKey] of yamlMapEntries(epMap)) {
-      if (!ownHas(planLayout.entryPoints, epKey)) {
-        yamlMapDelete(epMap, epKey);
-      }
-    }
-    for (const [epKey, pt] of Object.entries(planLayout.entryPoints)) {
-      const seq = new YAMLSeq();
-      seq.flow = true;
-      seq.items = [new Scalar(Math.round(pt.x)), new Scalar(Math.round(pt.y))];
-      yamlMapSet(doc, epMap, epKey, seq);
-    }
-    const stMap = ensureYamlMap(doc, planMap, "states");
-    for (const [stName] of yamlMapEntries(stMap)) {
-      if (!ownHas(planLayout.states, stName)) {
-        yamlMapDelete(stMap, stName);
-      }
-    }
-    for (const [stName, pt] of Object.entries(planLayout.states)) {
-      const seq = new YAMLSeq();
-      seq.flow = true;
-      seq.items = [new Scalar(Math.round(pt.x)), new Scalar(Math.round(pt.y))];
-      yamlMapSet(doc, stMap, stName, seq);
-    }
+    writePositions(doc, planMap, "entryPoints", planLayout.entryPoints);
+    writePositions(doc, planMap, "states", planLayout.states);
     if (planLayout.transitions !== undefined) {
       if (Object.keys(planLayout.transitions).length === 0) {
         yamlMapDelete(planMap, "transitions");
@@ -1221,7 +1279,7 @@ export function serializeLayoutYaml(
       }
     }
   }
-  return doc.toString(yamlStringifyOptionsFor(existingLayoutYaml ?? ""));
+  return stringifyYamlDoc(doc, existingLayoutYaml ?? "");
 }
 
 // ---------------------------------------------------------------------------
@@ -1270,23 +1328,74 @@ export function resolveElementKind(
   return resolveElementTarget(project, ref).kind;
 }
 
+/** A blackboard that key mappings read or write. */
+export interface KeyBoard {
+  blackboard: Record<string, BlackboardKeyDef>;
+  /** Keys come from the parent at run time, so alicaplan does not check them. */
+  inheritBlackboard?: boolean;
+}
+
+/** The type of a key, `undefined` if it is missing, `null` if it cannot be checked. */
+export function keyTypeOn(
+  board: KeyBoard | undefined,
+  key: string
+): string | null | undefined {
+  if (board?.inheritBlackboard) return null;
+  return ownGet(board?.blackboard, key)?.type;
+}
+
+/** alicaplan's key mapping rule: only the receiving end may be std::any. */
+export function keyTypesFit(
+  from: string | null | undefined,
+  to: string | null | undefined
+): boolean {
+  if (from === undefined || to === undefined) return false;
+  return from === null || to === null || to === "std::any" || from === to;
+}
+
+/** Blackboard of a transition's condition, inferred from `in` for inline expressions. */
+export function getTransitionBoard(
+  project: AlicaProject,
+  plan: PlanDef,
+  tr: TransitionDef
+): KeyBoard {
+  if (tr.condition) {
+    return resolveCondition(project, tr.condition) ?? { blackboard: dict() };
+  }
+  const blackboard = dict<BlackboardKeyDef>();
+  if (tr.expr !== undefined) {
+    for (const [name, mapping] of Object.entries(tr.in)) {
+      const type =
+        mapping.kind === "key"
+          ? ownGet(plan.blackboard, mapping.key ?? "")?.type
+          : typeof mapping.value === "boolean"
+          ? "bool"
+          : typeof mapping.value === "number"
+          ? Number.isInteger(mapping.value)
+            ? "int64"
+            : "double"
+          : "std::string";
+      if (type !== undefined) ownSet(blackboard, name, { name, type });
+    }
+  }
+  for (const [name, def] of Object.entries(tr.blackboard ?? {})) {
+    ownSet(blackboard, name, def);
+  }
+  return { blackboard };
+}
+
 export function getElementBlackboards(
   project: AlicaProject,
   ref: string
-): Array<{ name: string; blackboard: Record<string, BlackboardKeyDef> }> {
+): Array<KeyBoard & { name: string }> {
   const { kind, name } = resolveElementTarget(project, ref);
   if (kind === "plan") {
-    return [
-      { name, blackboard: ownGet(project.plans, name)?.blackboard ?? dict() },
-    ];
+    const plan = ownGet(project.plans, name);
+    return plan ? [plan] : [];
   }
   if (kind === "behaviour") {
-    return [
-      {
-        name,
-        blackboard: ownGet(project.behaviours, name)?.blackboard ?? dict(),
-      },
-    ];
+    const behaviour = ownGet(project.behaviours, name);
+    return behaviour ? [behaviour] : [];
   }
   if (kind === "placeholder") {
     return [
@@ -1299,15 +1408,12 @@ export function getElementBlackboards(
   if (kind === "plantype") {
     const pt = ownGet(project.plantypes, name);
     if (!pt) return [];
-    const boards: Array<{
-      name: string;
-      blackboard: Record<string, BlackboardKeyDef>;
-    }> = [];
+    const boards: PlanDef[] = [];
     for (const candRef of pt.plans) {
       const cand = resolveElementTarget(project, candRef);
       if (cand.kind === "plan") {
         const plan = ownGet(project.plans, cand.name);
-        if (plan) boards.push({ name: plan.name, blackboard: plan.blackboard });
+        if (plan) boards.push(plan);
       }
     }
     return boards;
@@ -1518,7 +1624,29 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
 
   for (const plan of plans) {
     const reachable = new Set<string>();
+    if (plan.entryPoints.length === 0) {
+      findings.push({
+        severity: "error",
+        code: "entry-point",
+        plan: plan.name,
+        message: `Plan '${plan.name}' has no entry points.`,
+      });
+    }
     for (const ep of plan.entryPoints) {
+      const initialProblem = reachable.has(ep.state)
+        ? "is already the initial state of another entry point"
+        : ownGet(plan.states, ep.state)?.terminal
+        ? "is a terminal state, so it cannot be an initial state"
+        : null;
+      if (initialProblem) {
+        findings.push({
+          severity: "error",
+          code: "entry-point",
+          plan: plan.name,
+          element: ep.state,
+          message: `State '${ep.state}' ${initialProblem}.`,
+        });
+      }
       if (resolveTaskName(project, ep.task) === null) {
         findings.push({
           severity: "error",
@@ -1575,6 +1703,15 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
           message: `Terminal state '${st.name}' cannot run child plans or behaviours.`,
         });
       }
+      if (st.terminal && plan.transitions.some((tr) => tr.from === st.name)) {
+        findings.push({
+          severity: "error",
+          code: "terminal-has-transitions",
+          plan: plan.name,
+          element: st.name,
+          message: `Terminal state '${st.name}' cannot have outgoing transitions.`,
+        });
+      }
       if (!reachable.has(st.name) && plan.entryPoints.length > 0) {
         findings.push({
           severity: "warning",
@@ -1599,8 +1736,7 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
         const childBoards = getElementBlackboards(project, child.ref);
         for (const [childKey, mapping] of Object.entries(child.in)) {
           if (mapping.kind === "key" && mapping.key) {
-            const parentDef = ownGet(plan.blackboard, mapping.key);
-            if (!parentDef) {
+            if (keyTypeOn(plan, mapping.key) === undefined) {
               findings.push({
                 severity: "error",
                 code: "unknown-parent-key",
@@ -1610,9 +1746,10 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
               });
             }
           }
-          for (const { name: targetName, blackboard: childBb } of childBoards) {
-            const targetDef = ownGet(childBb, childKey);
-            if (!targetDef) {
+          for (const board of childBoards) {
+            const targetName = board.name;
+            const targetType = keyTypeOn(board, childKey);
+            if (targetType === undefined) {
               findings.push({
                 severity: "error",
                 code: "unknown-child-key",
@@ -1623,26 +1760,25 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
               continue;
             }
             if (mapping.kind === "key" && mapping.key) {
-              const parentDef = ownGet(plan.blackboard, mapping.key);
+              const parentType = keyTypeOn(plan, mapping.key);
               if (
-                parentDef &&
-                targetDef.type !== "std::any" &&
-                parentDef.type !== targetDef.type
+                parentType !== undefined &&
+                !keyTypesFit(parentType, targetType)
               ) {
                 findings.push({
                   severity: "error",
                   code: "key-type-mismatch",
                   plan: plan.name,
                   element: st.name,
-                  message: `Type mismatch mapping '${mapping.key}' (${parentDef.type}) to '${targetName}.${childKey}' (${targetDef.type}).`,
+                  message: `Type mismatch mapping '${mapping.key}' (${parentType}) to '${targetName}.${childKey}' (${targetType}).`,
                 });
               }
             }
           }
         }
         for (const [parentKey, childKey] of Object.entries(child.out)) {
-          const parentDef = ownGet(plan.blackboard, parentKey);
-          if (!parentDef) {
+          const parentType = keyTypeOn(plan, parentKey);
+          if (parentType === undefined) {
             findings.push({
               severity: "error",
               code: "unknown-parent-key",
@@ -1651,9 +1787,10 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
               message: `Output mapping '${parentKey} <- ${child.ref}.${childKey}' references unknown plan key '${parentKey}'.`,
             });
           }
-          for (const { name: targetName, blackboard: childBb } of childBoards) {
-            const childDef = ownGet(childBb, childKey);
-            if (!childDef) {
+          for (const board of childBoards) {
+            const targetName = board.name;
+            const childType = keyTypeOn(board, childKey);
+            if (childType === undefined) {
               findings.push({
                 severity: "error",
                 code: "unknown-child-key",
@@ -1664,16 +1801,15 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
               continue;
             }
             if (
-              parentDef &&
-              parentDef.type !== "std::any" &&
-              parentDef.type !== childDef.type
+              parentType !== undefined &&
+              !keyTypesFit(childType, parentType)
             ) {
               findings.push({
                 severity: "error",
                 code: "key-type-mismatch",
                 plan: plan.name,
                 element: st.name,
-                message: `Type mismatch on output '${targetName}.${childKey}' (${childDef.type}) -> '${parentKey}' (${parentDef.type}).`,
+                message: `Type mismatch on output '${targetName}.${childKey}' (${childType}) -> '${parentKey}' (${parentType}).`,
               });
             }
           }
@@ -1718,43 +1854,35 @@ export function checkProjectClient(project: AlicaProject): DesignerFinding[] {
           message: `Transition '${tr.from} -> ${tr.to}' references unknown condition '${tr.condition}'.`,
         });
       }
-      const condBb = tr.condition
-        ? resolvedCond?.blackboard ?? dict()
-        : tr.blackboard ?? dict();
+      const condBoard = getTransitionBoard(project, plan, tr);
       for (const [condKey, mapping] of Object.entries(tr.in)) {
-        const condDef = ownGet(condBb, condKey);
-        if (!condDef) {
+        const arrow = `${tr.from} -> ${tr.to}`;
+        const report = (code: string, message: string) =>
           findings.push({
             severity: "error",
-            code: "unknown-condition-key",
+            code,
             plan: plan.name,
             element: tr.id,
-            message: `Transition '${tr.from} -> ${tr.to}' maps unknown condition key '${condKey}'.`,
+            message,
           });
-          continue;
-        }
-        if (mapping.kind === "key" && mapping.key) {
-          const parentDef = ownGet(plan.blackboard, mapping.key);
-          if (!parentDef) {
-            findings.push({
-              severity: "error",
-              code: "unknown-parent-key",
-              plan: plan.name,
-              element: tr.id,
-              message: `Transition '${tr.from} -> ${tr.to}' maps unknown plan key '${mapping.key}'.`,
-            });
-          } else if (
-            condDef.type !== "std::any" &&
-            parentDef.type !== condDef.type
-          ) {
-            findings.push({
-              severity: "error",
-              code: "key-type-mismatch",
-              plan: plan.name,
-              element: tr.id,
-              message: `Type mismatch mapping '${mapping.key}' (${parentDef.type}) into condition key '${condKey}' (${condDef.type}).`,
-            });
-          }
+        const parentKey = mapping.kind === "key" ? mapping.key : undefined;
+        const parentType = parentKey ? keyTypeOn(plan, parentKey) : null;
+        const condType = keyTypeOn(condBoard, condKey);
+        if (parentType === undefined) {
+          report(
+            "unknown-parent-key",
+            `Transition '${arrow}' maps unknown plan key '${parentKey}'.`
+          );
+        } else if (condType === undefined) {
+          report(
+            "unknown-condition-key",
+            `Transition '${arrow}' maps unknown condition key '${condKey}'.`
+          );
+        } else if (!keyTypesFit(parentType, condType)) {
+          report(
+            "key-type-mismatch",
+            `Type mismatch mapping '${parentKey}' (${parentType}) into condition key '${condKey}' (${condType}).`
+          );
         }
       }
     }
