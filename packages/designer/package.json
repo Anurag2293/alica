@@ -1,6 +1,6 @@
 {
   "name": "@alica/designer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Visual ALICA plan hierarchy viewer, blackboard data-flow tracer, and browser YAML plan editor",
   "license": "MIT",
   "type": "module",

@@ -539,4 +539,18 @@ roleset:
         .disabled
     ).toBe(true);
   });
+
+  it("uses no class names or ids that ad blockers hide", () => {
+    const { container } = render(<PlanDesigner yaml={SAMPLE_YAML} />);
+    const names = () =>
+      Array.from(container.querySelectorAll("*")).flatMap((el) => [
+        ...Array.from(el.classList),
+        ...(el.id ? [el.id] : []),
+      ]);
+    for (const tab of screen.getAllByRole("tab")) {
+      fireEvent.click(tab);
+      expect(names()).toContain("pd-root");
+      expect(names().filter((n) => /^ads?-/.test(n))).toEqual([]);
+    }
+  });
 });
