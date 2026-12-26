@@ -12,10 +12,10 @@ application built on it. See [design/architecture.md](design/architecture.md).
 | 3   | Platform skeleton             | GCP, Convex, Clerk and Vercel projects; TanStack Start app with invite-only Google sign-in                                 | Done; production Clerk needs a domain |
 | 4   | Behaviour library, conditions | Football behaviours players' plans use; conditions as expressions over blackboard keys                                     | Done                                  |
 | 5   | Match viewer                  | Viewer frame package and football renderer; replays play in the browser                                                    | Done                                  |
-| 6   | Hosted matches                | Compile service and match worker on Cloud Run; match queue, results and replays in Convex                                  | In progress                           |
-| 7   | Plan designer D0 to D2        | Viewer, data flow and key tracing, then editing in the browser ([design](design/plan-designer.md))                         |                                       |
-| 8   | Perception and message rules  | Partial perception and teammate message delivery rules, as world rules versions                                            |                                       |
-| 9   | Tournaments and stats         | Batch matches, rankings, leaderboard                                                                                       |                                       |
-| 10  | Live plan view (designer D3)  | Each robot's plan state and task allocation in the viewer                                                                  |                                       |
+| 6   | Hosted matches                | Compile service and match worker on Cloud Run; match queue, results and replays in Convex                                  | Done                                  |
+| 7   | Plan designer D0 to D2        | Viewer, data flow and key tracing, then editing in the browser ([design](design/plan-designer.md))                         | Done                                  |
+| 8   | Perception and message rules  | Partial perception and teammate message delivery rules, as world rules versions                                            | Done                                  |
+| 9   | Tournaments and stats         | Batch matches, rankings, leaderboard                                                                                       | Done                                  |
+| 10  | Live plan view (designer D3)  | Each robot's plan state and task allocation in the viewer                                                                  | Done                                  |
 
 `alica-football` may later add an rcssserver adapter as its own plugin.
