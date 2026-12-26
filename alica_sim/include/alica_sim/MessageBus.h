@@ -1,5 +1,8 @@
 #pragma once
 
+#include "alica_sim/SimClock.h"
+#include "alica_sim/World.h"
+
 #include <engine/IAlicaCommunication.h>
 #include <engine/containers/AgentAnnouncement.h>
 #include <engine/containers/AgentQuery.h>
@@ -11,7 +14,8 @@
 #include <engine/containers/SyncReady.h>
 #include <engine/containers/SyncTalk.h>
 
-#include <deque>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -27,31 +31,71 @@ using AlicaMessage =
 class MessageBus
 {
 public:
-    int join(const AlicaCommunicationHandlers& handlers, const std::string& agentName = "");
-    void leave(int member);
-    void post(int sender, AlicaMessage msg);
-    void deliver();
+    using PositionLookup = std::function<bool(int64_t, AgentPosition&)>;
 
-    size_t pending() const { return _queue.size(); }
+    void configure(const MessageBusRules& rules, uint64_t seed, PositionLookup positionLookup = {});
+    const MessageBusRules& rules() const { return _rules; }
+
+    int join(const AlicaCommunicationHandlers& handlers, const std::string& agentName = "", int64_t agentId = 0);
+    void leave(int member);
+    void post(int sender, AlicaMessage msg, AlicaTime sentAt = AlicaTime::zero());
+    void deliver();
+    void deliver(AlicaTime now);
+
+    // Between hold() and release(), posted messages are kept back. release() sends them under the
+    // rules, in post order, so members that joined in the meantime are recipients too.
+    void hold() { _holding = true; }
+    void release();
+
+    size_t pending() const { return _queue.size() + _held.size(); }
 
 private:
     struct Member
     {
         AlicaCommunicationHandlers handlers;
         std::string agentName;
+        int64_t agentId = 0;
     };
 
+    struct Envelope
+    {
+        AlicaTime deliverAt = AlicaTime::zero();
+        uint64_t seq = 0;
+        int sender = -1;
+        int recipient = -1; // -1 broadcasts to all current members != sender
+        AlicaMessage msg;
+    };
+
+    struct HeldMessage
+    {
+        int sender = -1;
+        AlicaMessage msg;
+        AlicaTime sentAt = AlicaTime::zero();
+    };
+
+    uint64_t nextRand();
+    double nextUnitDouble();
+
+    MessageBusRules _rules;
+    uint64_t _rngState = 0;
+    uint64_t _nextSeq = 0;
+    PositionLookup _positionLookup;
     std::vector<std::shared_ptr<const Member>> _members;
-    std::deque<std::pair<int, AlicaMessage>> _queue;
+    std::vector<Envelope> _queue;
+    bool _holding = false;
+    std::vector<HeldMessage> _held;
 };
 
 class SimCommunication : public IAlicaCommunication
 {
 public:
-    SimCommunication(const AlicaCommunicationHandlers& handlers, MessageBus& bus, std::string agentName = "")
+    SimCommunication(
+            const AlicaCommunicationHandlers& handlers, MessageBus& bus, std::string agentName = "", int64_t agentId = 0, const MatchTime* time = nullptr)
             : IAlicaCommunication(handlers)
             , _bus(bus)
             , _agentName(std::move(agentName))
+            , _agentId(agentId)
+            , _time(time)
     {
     }
 
@@ -73,6 +117,8 @@ private:
 
     MessageBus& _bus;
     std::string _agentName;
+    int64_t _agentId = 0;
+    const MatchTime* _time = nullptr;
     int _member = -1;
 };
 

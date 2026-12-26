@@ -80,6 +80,19 @@ void checkRole(const TeamConfig& team, const PlayerConfig& player, const YAML::N
     }
 }
 
+// Players know a teammate only once they receive its announcement. When rules can lose one, the
+// default of 30 s between announcements would keep teammates strangers for that long.
+void announceMoreOften(const MatchConfig& config, std::vector<YAML::Node>& engineConfigs)
+{
+    const std::string key = "AgentAnnouncementTimeInterval";
+    if (std::any_of(config.engine.begin(), config.engine.end(), [&](const auto& option) { return option.first == "Alica." + key; })) {
+        return;
+    }
+    for (YAML::Node& engine : engineConfigs) {
+        engine["Alica"][key] = 1;
+    }
+}
+
 std::string makeTempDir()
 {
     std::string pattern = (fs::temp_directory_path() / "alica_sim.XXXXXX").string();
@@ -155,10 +168,21 @@ void Match::start()
 
     _world->configure(_config.worldParams, _config.seed);
 
+    auto* deliveryWorld = dynamic_cast<MessageDeliveryWorld*>(_world.get());
+    const MessageBusRules rules = deliveryWorld ? deliveryWorld->messageBusRules() : MessageBusRules{};
+    if (rules.maxRange > 0.0 || rules.dropProbability > 0.0) {
+        announceMoreOften(_config, engineConfigs);
+    }
     int owner = 0;
     for (size_t teamIndex = 0; teamIndex < _config.teams.size(); ++teamIndex) {
         const TeamConfig& team = _config.teams[teamIndex];
         _buses.push_back(std::make_unique<MessageBus>());
+        _buses.back()->hold();
+        if (deliveryWorld) {
+            const uint64_t busSeed = _config.seed ^ (static_cast<uint64_t>(teamIndex + 1) * 0x517cc1b727220a95ULL);
+            _buses.back()->configure(
+                    rules, busSeed, [deliveryWorld](int64_t agentId, AgentPosition& out) { return deliveryWorld->agentPosition(agentId, out); });
+        }
         _factories.push_back(_makeTeamFactory(team));
         for (size_t playerIndex = 0; playerIndex < team.players.size(); ++playerIndex) {
             const PlayerConfig& player = team.players[playerIndex];
@@ -177,6 +201,10 @@ void Match::start()
             }
             _agents.back()->start(_factories.back()->creators());
         }
+    }
+    // Every player has joined by now, so what the first ones sent while starting reaches the later ones.
+    for (auto& bus : _buses) {
+        bus->release();
     }
 
     writeHeader();
@@ -197,7 +225,7 @@ void Match::tick()
         const AlicaTime t = _config.dt * _tick;
         _time.set(t);
         for (auto& bus : _buses) {
-            bus->deliver();
+            bus->deliver(t);
         }
         if (!_stopRequested) {
             _world->sense(t);
@@ -323,6 +351,17 @@ void Match::writeHeader()
     w.key("world").beginObject();
     w.field("name", _world->name());
     w.field("rulesVersion", _world->rulesVersion());
+    if (auto* deliveryWorld = dynamic_cast<MessageDeliveryWorld*>(_world.get())) {
+        const MessageBusRules rules = deliveryWorld->messageBusRules();
+        if (!rules.isDefault()) {
+            w.key("messageBus").beginObject();
+            w.key("latency").number(formatSeconds(rules.latency));
+            w.key("jitter").number(formatSeconds(rules.jitter));
+            w.field("dropProbability", rules.dropProbability);
+            w.field("maxRange", rules.maxRange);
+            w.endObject();
+        }
+    }
     _world->writeHeader(w);
     w.endObject();
     w.endObject();

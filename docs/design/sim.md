@@ -111,12 +111,15 @@ using AlicaMessage = std::variant<AllocationAuthorityInfo, AlicaEngineInfo, Plan
 
 class MessageBus {               // one per team
 public:
-    int join(const AlicaCommunicationHandlers&);   // returns the member index
+    void configure(const MessageBusRules&, uint64_t seed, PositionLookup);  // the delivery rules
+    int join(const AlicaCommunicationHandlers&, name, agentId);  // returns the member index
     void leave(int member);
-    void post(int sender, AlicaMessage msg);       // copies into the queue
-    void deliver();              // delivers everything queued so far, in send order, to every
-                                 // member except the sender; messages posted during delivery
-                                 // wait for the next call
+    void post(int sender, AlicaMessage msg, AlicaTime sentAt);   // copies into the queue
+    void deliver(AlicaTime now);  // delivers what is due by now, ordered by due time and then send
+                                  // order, to every member except the sender; messages posted
+                                  // during delivery wait for the next call
+    void hold();                  // keeps posted messages back ...
+    void release();               // ... and sends them now, also to members that joined since
 };
 
 class SimCommunication : public alica::IAlicaCommunication {
@@ -124,9 +127,24 @@ class SimCommunication : public alica::IAlicaCommunication {
 };
 ```
 
-`sendRoleSwitch` goes to the bus like the rest; members ignore what the engine ignores. The bus
-is the place for later delivery rules (delay, loss, reordering), which belong to the world's
-rules version.
+`sendRoleSwitch` goes to the bus like the rest; members ignore what the engine ignores.
+
+Without rules, every message is delivered at the next tick's start. A world can set delivery rules,
+which belong to its rules version, through `MessageDeliveryWorld`. They apply per recipient when a
+message is sent:
+
+- `maxRange` (0 is unlimited): a recipient further away than this does not get the message. A player
+  whose position the world does not know is in range.
+- `dropProbability`: the chance that a recipient does not get the message.
+- `latency` and `jitter`: the message is due after `latency` plus a uniform delay in `[0, jitter]`,
+  and arrives at the start of the first tick at or after that. Jitter can reorder messages.
+
+The random numbers come from the match seed and the team's index. The buses hold what players send
+while the match starts until all of them have joined.
+
+Players know a teammate only once they receive its announcement. With `maxRange` or
+`dropProbability` set, `Alica.AgentAnnouncementTimeInterval` therefore defaults to 1 s instead of
+30 s, so players that come into range soon learn of each other.
 
 ### World plugin
 
@@ -152,6 +170,15 @@ class BlackboardAwareWorld {  // optional extension interface, discovered via dy
 public:
     virtual ~BlackboardAwareWorld() = default;
     virtual void attachBlackboard(int64_t agentId, alica::Blackboard& globalBb) = 0;
+};
+
+struct MessageBusRules { AlicaTime latency; AlicaTime jitter; double dropProbability; double maxRange; };
+
+class MessageDeliveryWorld {  // optional extension interface, discovered via dynamic_cast
+public:
+    virtual ~MessageDeliveryWorld() = default;
+    virtual MessageBusRules messageBusRules() const = 0;  // read after configure
+    virtual bool agentPosition(int64_t agentId, AgentPosition& out) const = 0;  // false if unknown
 };
 
 extern "C" alica::sim::World* alica_sim_create_world();  // exported by a plugin library
@@ -256,11 +283,11 @@ A tick covers the half-open interval `[t, t + dt)`. Inputs become visible at its
 callback runs before them, so nothing consumes an input earlier than its time:
 
 1. `matchTime.set(t)`.
-2. Every team bus: `deliver()`, in team order. Messages are stamped `t`.
+2. Every team bus: `deliver(t)`, in team order. Messages are stamped `t`.
 3. `world.sense(t)`.
 4. `scheduler.runUntil(t + dt)`: engine loops and behaviour runs due in `[t, t + dt)`, each at
-   its own due time. Messages they send are delivered at the next tick's start, never earlier
-   than they were sent.
+   its own due time. Messages they send are delivered at the next tick's start or, with delivery
+   rules, later, never earlier than they were sent.
 5. `world.step(t, dt)`, then `t += dt` and `matchTime.set(t)`, so anything after the tick
    (recording, `stop()` and termination hooks) sees the tick's end time.
 6. Record a frame if `tick % recordEvery == 0`.
@@ -279,6 +306,8 @@ Agents are created and started in config order: teams in order, players in order
 JSON Lines, one object per line:
 
 1. Header: `{"format": "alica-sim-replay", "version": 1, "match": <the resolved match config>, "provenance": {...}, "world": {"name", "rulesVersion", ...writeHeader}}`.
+   Delivery rules that are set are in `world` as `messageBus`: `latency` and `jitter` in seconds,
+   `dropProbability` and `maxRange`.
 2. One line per recorded frame: `{"t": <seconds>, "tick": <n>, ...writeFrame}`.
 3. Last line: `{"result": {...writeResult}, "ticks": <n>}`.
 
@@ -357,7 +386,8 @@ at least 1 ns, `duration` at least `dt`, both at most 4e9 s; infinity and NaN ar
 
 - Scheduler: ordering, multiple fires per pass, cancel during dispatch, create during dispatch,
   no drift over 10^6 ticks.
-- MessageBus: no self-delivery, send order, messages posted during delivery wait, teams isolated.
+- MessageBus: no self-delivery, send order, messages posted during delivery wait, teams isolated;
+  latency, range, seeded drop and jitter, and messages held while the players join.
 - An engine on the sim clock: a test world plugin and a small test team (plans compiled with
   `alicaplan`, behaviours loaded through `alica_dynamic_loading`, both in `alica_sim/test`);
   plan transitions happen at the expected match times.
@@ -393,5 +423,5 @@ at least 1 ns, `duration` at least `dt`, both at most 4e9 s; infinity and NaN ar
 ## Later
 
 - Live view: the runner serves the replay frames over a local WebSocket as they are produced.
-- Partial perception and message delivery rules, as world rules versions.
+- Partial perception, as a world rules version.
 - Behaviours as WebAssembly with a per-tick budget.

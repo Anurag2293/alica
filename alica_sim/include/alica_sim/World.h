@@ -27,6 +27,22 @@ struct AgentSpec
     YAML::Node params;
 };
 
+struct AgentPosition
+{
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct MessageBusRules
+{
+    AlicaTime latency = AlicaTime::zero();
+    AlicaTime jitter = AlicaTime::zero();
+    double dropProbability = 0.0;
+    double maxRange = 0.0; // 0 = unlimited range; > 0 = 2D Euclidean distance limit
+
+    bool isDefault() const { return latency == AlicaTime::zero() && jitter == AlicaTime::zero() && dropProbability == 0.0 && maxRange == 0.0; }
+};
+
 class World
 {
 public:
@@ -51,6 +67,16 @@ class BlackboardAwareWorld
 public:
     virtual ~BlackboardAwareWorld() = default;
     virtual void attachBlackboard(int64_t agentId, alica::Blackboard& globalBlackboard) = 0;
+};
+
+// Optional extension interface for world plugins that define teammate message delivery
+// rules (latency, jitter, packet drop, range limits) as part of their world rules version.
+class MessageDeliveryWorld
+{
+public:
+    virtual ~MessageDeliveryWorld() = default;
+    virtual MessageBusRules messageBusRules() const = 0;
+    virtual bool agentPosition(int64_t agentId, AgentPosition& out) const = 0;
 };
 
 using CreateWorldFn = World* (*) ();
