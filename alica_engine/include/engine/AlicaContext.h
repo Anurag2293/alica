@@ -51,6 +51,20 @@ namespace test
 class TestContext;
 }
 
+struct ActivePlanNodeSnapshot
+{
+    std::string plan;
+    std::string state;
+    std::string task;
+    bool isBehaviour = false;
+};
+
+struct AgentPlanSnapshot
+{
+    std::string role;
+    std::vector<ActivePlanNodeSnapshot> activeNodes;
+};
+
 /**
  * Alica creators that framework uses to instantiate various behaviours, utilities, conditions or constraints.
  */
@@ -479,6 +493,14 @@ public:
 
     //[[deprecated("temporary method")]]
     const std::unordered_map<size_t, std::unique_ptr<ISolverBase>>& getSolvers() const { return _solvers; };
+
+    /**
+     * Snapshot the agent's current role and active plan/state/task tree for
+     * replay recording and live plan inspection.
+     * Call it only while the engine is not ticking, for example between ticks of a
+     * single-threaded scheduler: the engine may delete running plans during a tick.
+     */
+    AgentPlanSnapshot getActivePlanSnapshot() const;
 
 private:
     static constexpr const char* LOGNAME = "AlicaContext";

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from alica_match_worker.worker import (
     MatchAlreadyFinishedError,
@@ -15,6 +16,7 @@ from alica_match_worker.worker import (
     MatchJobValidationError,
     WorkerConfig,
     WorkerExecutionError,
+    execute_match_locally,
     inspect_replay_file,
     main as worker_main,
     run_match_job,
@@ -610,3 +612,42 @@ roleset:
         assert header["match"]["teams"][0]["plans"] == ["team_0"]
         # Provenance hash written by alica_sim_run must match alica-compile-service's plansSha256 byte-for-byte!
         assert header["provenance"]["teams"]["Blue"]["plans"] == compiled["plansSha256"]
+
+
+def test_validate_and_forward_record_agent_states(tmp_path):
+    base = _sample_job()
+    assert validate_match_job(base)["recordAgentStates"] is False
+
+    enabled = {**base, "recordAgentStates": True}
+    assert validate_match_job(enabled)["recordAgentStates"] is True
+
+    with pytest.raises(MatchJobValidationError, match="recordAgentStates"):
+        validate_match_job({**base, "recordAgentStates": "yes"})
+
+    # Verify match.yaml receives recordAgentStates: true when enabled.
+    captured_yaml = tmp_path / "captured.yaml"
+    fake_sim = tmp_path / "fake_sim.sh"
+    fake_sim.write_text(
+        "#!/bin/sh\n"
+        f'cp "$1" "{captured_yaml}"\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "--out" ]; then OUT="$2"; shift 2; continue; fi\n'
+        "  shift\n"
+        "done\n"
+        "printf '{\"format\":\"alica-sim-replay\",\"version\":1}\\n{\"result\":{\"winner\":\"Blue\"},\"ticks\":1}\\n' > \"$OUT\"\n",
+        encoding="utf-8",
+    )
+    fake_sim.chmod(0o755)
+    out_replay = tmp_path / "replay.jsonl"
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+    execute_match_locally(
+        enabled,
+        sim_bin=str(fake_sim),
+        plugin_paths=(),
+        timeout_seconds=10.0,
+        out_replay_path=str(out_replay),
+        work_root=str(work_root),
+    )
+    loaded = yaml.safe_load(captured_yaml.read_text(encoding="utf-8"))
+    assert loaded["recordAgentStates"] is True

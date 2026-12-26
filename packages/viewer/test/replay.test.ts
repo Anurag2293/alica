@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ReplayBuilder, ReplayParseError, parseReplay } from "../src/replay.js";
+import {
+  ReplayBuilder,
+  ReplayParseError,
+  extractLiveAgentHighlights,
+  parseReplay,
+} from "../src/replay.js";
 
 const HEADER = JSON.stringify({
   format: "alica-sim-replay",
@@ -67,6 +72,63 @@ describe("parseReplay", () => {
       ticks: 6,
     });
   });
+
+  it("parses optional per-frame agentStates and extracts live plan highlights", () => {
+    const frameWithAgents = JSON.stringify({
+      t: 0,
+      tick: 0,
+      agentStates: {
+        blue1: {
+          role: "Striker",
+          active: [
+            { plan: "Match", state: "Play", task: "Attack" },
+            { plan: "Offense", state: "GetBall", task: "Attack" },
+            { plan: "Dribble", behaviour: true },
+          ],
+        },
+      },
+    });
+    const replay = parseReplay([HEADER, frameWithAgents, RESULT].join("\n"));
+    const highlights = extractLiveAgentHighlights(
+      replay.frames[0],
+      replay.header,
+      { Blue: "#2563eb" }
+    );
+    expect(highlights).toEqual([
+      {
+        agentId: "1",
+        agentName: "blue1",
+        teamName: "Blue",
+        role: "Striker",
+        colour: "#2563eb",
+        planName: "Match",
+        stateName: "Play",
+        taskName: "Attack",
+      },
+      {
+        agentId: "1",
+        agentName: "blue1",
+        teamName: "Blue",
+        role: "Striker",
+        colour: "#2563eb",
+        planName: "Offense",
+        stateName: "GetBall",
+        taskName: "Attack",
+      },
+    ]);
+  });
+
+  it.each([["xy"], [[{ role: "a" }]], [null]])(
+    "drops a malformed agentStates value %j",
+    (agentStates) => {
+      const frame = JSON.stringify({ t: 0, tick: 0, agentStates });
+      const replay = parseReplay([HEADER, frame, RESULT].join("\n"));
+      expect(replay.frames[0]).toEqual({ t: 0, tick: 0 });
+      expect(
+        extractLiveAgentHighlights(replay.frames[0], replay.header)
+      ).toEqual([]);
+    }
+  );
 
   it("supports UTF-8 BOM, CRLF line endings, and custom world parsers", () => {
     const raw = `\uFEFF${HEADER}\r\n\r\n${FRAME_0}\r\n${FRAME_3}\r\n${RESULT}`;

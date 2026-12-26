@@ -1,6 +1,14 @@
-export { ReplayBuilder, ReplayParseError, parseReplay } from "./replay.js";
+export {
+  ReplayBuilder,
+  ReplayParseError,
+  extractLiveAgentHighlights,
+  parseReplay,
+} from "./replay.js";
 export type {
+  LiveAgentHighlight,
   Replay,
+  ReplayAgentActiveNode,
+  ReplayAgentPlanSnapshot,
   ReplayFrame,
   ReplayHeader,
   ReplayLibraryProvenance,

@@ -706,5 +706,26 @@ TEST(MatchTest, APlayerWithoutARoleIsAConfigError)
     EXPECT_THROW(match->start(), ConfigError);
 }
 
+TEST(MatchTest, RecordsPerTickActivePlanStateAndTaskAllocation)
+{
+    MatchConfig config = testConfig(1, 1, 1.5);
+    config.recordAgentStates = true;
+    std::ostringstream replay;
+    auto match = makeMatch(config, &replay);
+    runMatch(*match, 0);
+
+    const std::string out = replay.str();
+    EXPECT_NE(out.find("\"recordAgentStates\":true"), std::string::npos);
+    EXPECT_NE(out.find("\"agentStates\":{"), std::string::npos);
+    EXPECT_NE(out.find("\"t0p0\":{"), std::string::npos);
+    EXPECT_NE(out.find("\"role\":\"Player\""), std::string::npos);
+    EXPECT_NE(out.find("\"plan\":\"TestMaster\""), std::string::npos);
+    EXPECT_NE(out.find("\"task\":\"Play\""), std::string::npos);
+    EXPECT_NE(out.find("\"state\":\"Move\""), std::string::npos);
+    EXPECT_NE(out.find("\"state\":\"Done\""), std::string::npos);
+    EXPECT_NE(out.find("\"plan\":\"Walk\",\"behaviour\":true"), std::string::npos);
+    EXPECT_NE(out.find("\"plan\":\"Rest\",\"behaviour\":true"), std::string::npos);
+}
+
 } // namespace
 } // namespace alica::sim

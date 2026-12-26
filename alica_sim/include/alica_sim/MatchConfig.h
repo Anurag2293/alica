@@ -45,6 +45,7 @@ struct MatchConfig
     AlicaTime dt = AlicaTime::milliseconds(10);
     AlicaTime duration;
     int recordEvery = 1;
+    bool recordAgentStates = false;
     std::vector<std::pair<std::string, YAML::Node>> engine;
     std::vector<TeamConfig> teams;
 };

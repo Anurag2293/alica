@@ -1,9 +1,17 @@
 #include "engine/AlicaContext.h"
 #include "engine/AlicaEngine.h"
 #include "engine/AlicaTimer.h"
+#include "engine/IRoleAssignment.h"
+#include "engine/PlanBase.h"
+#include "engine/RunningPlan.h"
 #include "engine/Types.h"
 #include "engine/constraintmodul/VariableSyncModule.h"
 #include "engine/logging/AlicaDefaultLogger.h"
+#include "engine/model/AbstractPlan.h"
+#include "engine/model/EntryPoint.h"
+#include "engine/model/Role.h"
+#include "engine/model/State.h"
+#include "engine/model/Task.h"
 #include "engine/modelmanagement/factories/BlackboardBlueprintFactory.h"
 
 #include <engine/FileSystem.h>
@@ -273,6 +281,53 @@ Blackboard& AlicaContext::editGlobalBlackboard()
 const std::shared_ptr<Blackboard> AlicaContext::getGlobalBlackboardShared()
 {
     return _globalBlackboard;
+}
+
+AgentPlanSnapshot AlicaContext::getActivePlanSnapshot() const
+{
+    AgentPlanSnapshot snap;
+    if (!_initialized || !_engine) {
+        return snap;
+    }
+    if (const Role* role = _engine->getRoleAssignment().getOwnRole()) {
+        snap.role = role->getName();
+    }
+
+    auto walk = [&](auto& self, const RunningPlan* rp) -> void {
+        if (!rp) {
+            return;
+        }
+        std::vector<RunningPlan*> children;
+        {
+            auto lock = rp->getReadLock();
+            if (!rp->isActive()) {
+                return;
+            }
+            ActivePlanNodeSnapshot node;
+            node.isBehaviour = rp->isBehaviour();
+            if (const AbstractPlan* plan = rp->getActivePlan()) {
+                node.plan = plan->getName();
+            }
+            if (const State* state = rp->getActiveState()) {
+                node.state = state->getName();
+            }
+            if (const EntryPoint* ep = rp->getActiveEntryPoint()) {
+                if (const Task* task = ep->getTask()) {
+                    node.task = task->getName();
+                }
+            }
+            if (!node.plan.empty() || !node.state.empty()) {
+                snap.activeNodes.push_back(std::move(node));
+            }
+            children = rp->getChildren();
+        }
+        for (const RunningPlan* child : children) {
+            self(self, child);
+        }
+    };
+
+    walk(walk, _engine->getPlanBase().getRootNode());
+    return snap;
 }
 
 } // namespace alica

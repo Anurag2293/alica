@@ -374,6 +374,32 @@ void Match::recordFrame()
     _writer.beginObject();
     _writer.key("t").number(formatSeconds(_time.now()));
     _writer.field("tick", _tick);
+    if (_config.recordAgentStates) {
+        _writer.key("agentStates").beginObject();
+        for (const auto& agent : _agents) {
+            const AgentPlanSnapshot snap = agent->context().getActivePlanSnapshot();
+            _writer.key(agent->name()).beginObject();
+            _writer.field("role", snap.role);
+            _writer.key("active").beginArray();
+            for (const ActivePlanNodeSnapshot& node : snap.activeNodes) {
+                _writer.beginObject();
+                _writer.field("plan", node.plan);
+                if (!node.state.empty()) {
+                    _writer.field("state", node.state);
+                }
+                if (!node.task.empty()) {
+                    _writer.field("task", node.task);
+                }
+                if (node.isBehaviour) {
+                    _writer.field("behaviour", true);
+                }
+                _writer.endObject();
+            }
+            _writer.endArray();
+            _writer.endObject();
+        }
+        _writer.endObject();
+    }
     _world->writeFrame(_writer);
     _writer.endObject();
     writeLine();

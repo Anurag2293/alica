@@ -253,6 +253,7 @@ MatchConfig parseMatchConfig(const YAML::Node& root, const std::string& baseDirS
     if (config.recordEvery < 1) {
         throw ConfigError("match config: 'recordEvery' must be at least 1");
     }
+    config.recordAgentStates = optionalAs<bool>(root, "recordAgentStates", "match config", false);
     flatten(optionalMap(root, "engine", "match config"), "", config.engine);
 
     YAML::Node teams = required(root, "teams", "match config");
@@ -307,6 +308,9 @@ void writeMatchConfigFields(JsonWriter& w, const MatchConfig& config)
     w.key("dt").number(formatSeconds(config.dt));
     w.key("duration").number(formatSeconds(config.duration));
     w.field("recordEvery", config.recordEvery);
+    if (config.recordAgentStates) {
+        w.field("recordAgentStates", true);
+    }
     w.key("engine").beginObject();
     for (const auto& [path, value] : config.engine) {
         w.field(path, value);
