@@ -430,19 +430,19 @@ export function PlanDesigner({
       <li key={node.path.join("/")}>
         <button
           type="button"
-          className={`ad-tree-btn${isActive ? " active" : ""}`}
+          className={`pd-tree-btn${isActive ? " active" : ""}`}
           style={{ paddingLeft: `${0.5 + node.depth * 0.85}rem` }}
           onClick={() => openPlan(node.planName, node.path)}
         >
-          <span className="ad-dot ad-dot-plan" />
+          <span className="pd-dot pd-dot-plan" />
           <span>{node.planName}</span>
           {node.usedCount > 1 ? (
-            <span className="ad-count-badge">×{node.usedCount}</span>
+            <span className="pd-count-badge">×{node.usedCount}</span>
           ) : null}
-          {node.isCycle ? <span className="ad-warn-badge">cycle</span> : null}
+          {node.isCycle ? <span className="pd-warn-badge">cycle</span> : null}
         </button>
         {node.children.length > 0 ? (
-          <ul className="ad-tree-list">
+          <ul className="pd-tree-list">
             {node.children.map((child) => renderHierarchyNode(child))}
           </ul>
         ) : null}
@@ -503,16 +503,16 @@ export function PlanDesigner({
       : undefined;
 
   return (
-    <div className="ad-root">
+    <div className="pd-root">
       {/* Top toolbar */}
-      <div className="ad-toolbar">
-        <div className="ad-breadcrumb" aria-label="Plan breadcrumb">
+      <div className="pd-toolbar">
+        <div className="pd-breadcrumb" aria-label="Plan breadcrumb">
           {crumbs.map((name, idx) => (
-            <span key={`${name}-${idx}`} className="ad-crumb-item">
-              {idx > 0 ? <span className="ad-crumb-sep">/</span> : null}
+            <span key={`${name}-${idx}`} className="pd-crumb-item">
+              {idx > 0 ? <span className="pd-crumb-sep">/</span> : null}
               <button
                 type="button"
-                className={`ad-crumb-btn${
+                className={`pd-crumb-btn${
                   idx === crumbs.length - 1 ? " active" : ""
                 }`}
                 onClick={() => openPlan(name, crumbs.slice(0, idx + 1))}
@@ -523,14 +523,14 @@ export function PlanDesigner({
           ))}
         </div>
 
-        <div className="ad-tabs" role="tablist">
+        <div className="pd-tabs" role="tablist">
           {(["canvas", "dataflow", "roles", "yaml"] as const).map((t) => (
             <button
               key={t}
               type="button"
               role="tab"
               aria-selected={tab === t}
-              className={`ad-tab-btn${tab === t ? " active" : ""}`}
+              className={`pd-tab-btn${tab === t ? " active" : ""}`}
               onClick={() => setTab(t)}
             >
               {t === "canvas"
@@ -544,12 +544,12 @@ export function PlanDesigner({
           ))}
         </div>
 
-        <div className="ad-toolbar-actions">
+        <div className="pd-toolbar-actions">
           {!readOnly ? (
             <>
               <button
                 type="button"
-                className="ad-btn"
+                className="pd-btn"
                 onClick={handleUndo}
                 disabled={undoStack.length === 0}
               >
@@ -557,7 +557,7 @@ export function PlanDesigner({
               </button>
               <button
                 type="button"
-                className="ad-btn"
+                className="pd-btn"
                 onClick={handleRedo}
                 disabled={redoStack.length === 0}
               >
@@ -569,7 +569,7 @@ export function PlanDesigner({
             <>
               <button
                 type="button"
-                className="ad-btn"
+                className="pd-btn"
                 disabled={!canMutateGraph || layoutError !== null}
                 onClick={() =>
                   commitLayout(autoArrangePlan(project, activePlan.name))
@@ -577,7 +577,7 @@ export function PlanDesigner({
               >
                 Auto-arrange
               </button>
-              <label className="ad-checkbox">
+              <label className="pd-checkbox">
                 <input
                   type="checkbox"
                   checked={snapToGrid}
@@ -585,7 +585,7 @@ export function PlanDesigner({
                 />
                 Snap
               </label>
-              <label className="ad-checkbox">
+              <label className="pd-checkbox">
                 <input
                   type="checkbox"
                   checked={lockLayout}
@@ -599,52 +599,52 @@ export function PlanDesigner({
       </div>
 
       {parseError && tab !== "yaml" ? (
-        <div className="ad-parse-banner" role="alert">
+        <div className="pd-parse-banner" role="alert">
           Visual editing paused while YAML has a parse error ({parseError}). Fix
           it in the YAML tab{undoStack.length > 0 ? " or click Undo" : ""}.
         </div>
       ) : null}
 
       {/* Main 3-pane body */}
-      <div className="ad-workspace">
+      <div className="pd-workspace">
         {/* Left pane: Hierarchy + Library */}
-        <aside className="ad-sidebar">
-          <div className="ad-section">
+        <aside className="pd-sidebar">
+          <div className="pd-section">
             <h3>Hierarchy</h3>
             {hierarchy.length === 0 ? (
-              <p className="ad-muted ad-small">No plans defined.</p>
+              <p className="pd-muted pd-small">No plans defined.</p>
             ) : (
-              <ul className="ad-tree-list">
+              <ul className="pd-tree-list">
                 {hierarchy.map((root) => renderHierarchyNode(root))}
               </ul>
             )}
           </div>
 
           {project ? (
-            <div className="ad-section">
+            <div className="pd-section">
               <h3>Library</h3>
-              <div className="ad-lib-group">
-                <div className="ad-lib-label">
+              <div className="pd-lib-group">
+                <div className="pd-lib-label">
                   Behaviours ({Object.keys(project.behaviours).length})
                 </div>
-                <ul className="ad-lib-list">
+                <ul className="pd-lib-list">
                   {Object.keys(project.behaviours).map((bName) => {
                     const uses =
                       ownGet(usage.usedIn, `element:${bName}`)?.length ?? 0;
                     return (
-                      <li key={bName} className="ad-lib-item">
-                        <span className="ad-dot ad-dot-behaviour" />
-                        <span className="ad-lib-name" title={bName}>
+                      <li key={bName} className="pd-lib-item">
+                        <span className="pd-dot pd-dot-behaviour" />
+                        <span className="pd-lib-name" title={bName}>
                           {bName}
                         </span>
-                        <span className="ad-count-badge">{uses}</span>
+                        <span className="pd-count-badge">{uses}</span>
                         {canMutateGraph &&
                         selectedState &&
                         !selectedState.terminal &&
                         activePlan ? (
                           <button
                             type="button"
-                            className="ad-mini-btn"
+                            className="pd-mini-btn"
                             title={`Add ${bName} to ${selectedState.name}`}
                             onClick={() =>
                               commitProject(
@@ -666,17 +666,17 @@ export function PlanDesigner({
                 </ul>
               </div>
 
-              <div className="ad-lib-group">
-                <div className="ad-lib-label">
+              <div className="pd-lib-group">
+                <div className="pd-lib-label">
                   Plans ({Object.keys(project.plans).length})
                 </div>
-                <ul className="ad-lib-list">
+                <ul className="pd-lib-list">
                   {Object.keys(project.plans).map((pName) => (
-                    <li key={pName} className="ad-lib-item">
-                      <span className="ad-dot ad-dot-plan" />
+                    <li key={pName} className="pd-lib-item">
+                      <span className="pd-dot pd-dot-plan" />
                       <button
                         type="button"
-                        className="ad-link-btn ad-lib-name"
+                        className="pd-link-btn pd-lib-name"
                         onClick={() => openPlan(pName)}
                       >
                         {pName}
@@ -688,7 +688,7 @@ export function PlanDesigner({
                       pName !== activePlan.name ? (
                         <button
                           type="button"
-                          className="ad-mini-btn"
+                          className="pd-mini-btn"
                           title={`Add ${pName} to ${selectedState.name}`}
                           onClick={() =>
                             commitProject(
@@ -709,16 +709,16 @@ export function PlanDesigner({
                 </ul>
               </div>
 
-              <div className="ad-lib-group">
-                <div className="ad-lib-label">
+              <div className="pd-lib-group">
+                <div className="pd-lib-label">
                   Conditions ({Object.keys(project.conditions).length})
                 </div>
-                <ul className="ad-lib-list">
+                <ul className="pd-lib-list">
                   {Object.keys(project.conditions).map((cName) => (
-                    <li key={cName} className="ad-lib-item">
-                      <span className="ad-dot ad-dot-cond" />
-                      <span className="ad-lib-name">{cName}</span>
-                      <span className="ad-count-badge">
+                    <li key={cName} className="pd-lib-item">
+                      <span className="pd-dot pd-dot-cond" />
+                      <span className="pd-lib-name">{cName}</span>
+                      <span className="pd-count-badge">
                         {ownGet(usage.usedIn, `condition:${cName}`)?.length ??
                           0}
                       </span>
@@ -731,10 +731,10 @@ export function PlanDesigner({
         </aside>
 
         {/* Center pane */}
-        <div className="ad-center">
+        <div className="pd-center">
           {tab === "yaml" ? (
             <textarea
-              className="ad-yaml-textarea"
+              className="pd-yaml-textarea"
               value={rawYaml}
               readOnly={readOnly}
               spellCheck={false}
@@ -742,11 +742,11 @@ export function PlanDesigner({
               onChange={(e) => handleRawYamlChange(e.target.value)}
             />
           ) : !project || !activePlan ? (
-            <div className="ad-empty">
+            <div className="pd-empty">
               {parseError ? (
-                <p className="ad-error-text">YAML parse error: {parseError}</p>
+                <p className="pd-error-text">YAML parse error: {parseError}</p>
               ) : (
-                <p className="ad-muted">No plan available to display.</p>
+                <p className="pd-muted">No plan available to display.</p>
               )}
             </div>
           ) : tab === "canvas" ? (
@@ -806,25 +806,25 @@ export function PlanDesigner({
         </div>
 
         {/* Right pane: Contextual Inspector */}
-        <aside className="ad-inspector">
+        <aside className="pd-inspector">
           <h3>Inspector</h3>
           {!project || !activePlan ? (
-            <p className="ad-muted ad-small">
+            <p className="pd-muted pd-small">
               Select a plan element to inspect.
             </p>
           ) : selectedState ? (
-            <div className="ad-insp-body">
-              <div className="ad-insp-title">State: {selectedState.name}</div>
+            <div className="pd-insp-body">
+              <div className="pd-insp-title">State: {selectedState.name}</div>
               {selectedState.terminal ? (
-                <div className="ad-type-badge">
+                <div className="pd-type-badge">
                   terminal: {selectedState.terminal}
                 </div>
               ) : null}
 
               {canMutateGraph ? (
-                <div className="ad-insp-group">
-                  <label className="ad-small">Rename state</label>
-                  <div className="ad-row">
+                <div className="pd-insp-group">
+                  <label className="pd-small">Rename state</label>
+                  <div className="pd-row">
                     <input
                       type="text"
                       value={renameDraft}
@@ -833,7 +833,7 @@ export function PlanDesigner({
                     />
                     <button
                       type="button"
-                      className="ad-btn"
+                      className="pd-btn"
                       onClick={() => {
                         if (!renameDraft.trim()) return;
                         const nextName = renameDraft.trim();
@@ -860,19 +860,19 @@ export function PlanDesigner({
                 </div>
               ) : null}
 
-              <div className="ad-insp-group">
-                <div className="ad-lib-label">
+              <div className="pd-insp-group">
+                <div className="pd-lib-label">
                   Children ({selectedState.children.length})
                 </div>
                 {selectedState.children.length === 0 ? (
-                  <p className="ad-muted ad-small">No children assigned.</p>
+                  <p className="pd-muted pd-small">No children assigned.</p>
                 ) : (
-                  <ul className="ad-lib-list">
+                  <ul className="pd-lib-list">
                     {selectedState.children.map((c, idx) => (
-                      <li key={idx} className="ad-lib-item">
+                      <li key={idx} className="pd-lib-item">
                         <button
                           type="button"
-                          className="ad-link-btn ad-lib-name"
+                          className="pd-link-btn pd-lib-name"
                           onClick={() =>
                             setSelection({
                               kind: "child",
@@ -887,7 +887,7 @@ export function PlanDesigner({
                         {canMutateGraph ? (
                           <button
                             type="button"
-                            className="ad-mini-btn"
+                            className="pd-mini-btn"
                             onClick={() =>
                               commitProject(
                                 removeChildFromState(
@@ -909,8 +909,8 @@ export function PlanDesigner({
               </div>
 
               {canMutateGraph && !selectedState.terminal ? (
-                <div className="ad-insp-group">
-                  <div className="ad-lib-label">
+                <div className="pd-insp-group">
+                  <div className="pd-lib-label">
                     Add transition from {selectedState.name}
                   </div>
                   <select
@@ -932,7 +932,7 @@ export function PlanDesigner({
                   />
                   <button
                     type="button"
-                    className="ad-btn"
+                    className="pd-btn"
                     disabled={!newTrTo || !newTrCond.trim()}
                     onClick={() => {
                       const condText = newTrCond.trim();
@@ -961,7 +961,7 @@ export function PlanDesigner({
               {canMutateGraph ? (
                 <button
                   type="button"
-                  className="ad-btn ad-btn-danger"
+                  className="pd-btn pd-btn-danger"
                   onClick={() => {
                     commitProject(
                       deleteState(project, activePlan.name, selectedState.name)
@@ -974,23 +974,23 @@ export function PlanDesigner({
               ) : null}
             </div>
           ) : selectedChild && selection?.kind === "child" ? (
-            <div className="ad-insp-body">
-              <div className="ad-insp-title">Child: {selectedChild.ref}</div>
-              <p className="ad-muted ad-small">
+            <div className="pd-insp-body">
+              <div className="pd-insp-title">Child: {selectedChild.ref}</div>
+              <p className="pd-muted pd-small">
                 In state {selection.stateName}
               </p>
               {selectedChildTarget?.kind === "plan" ? (
                 <button
                   type="button"
-                  className="ad-btn"
+                  className="pd-btn"
                   onClick={() => openPlan(selectedChildTarget.name)}
                 >
                   Open child plan
                 </button>
               ) : null}
 
-              <div className="ad-insp-group">
-                <div className="ad-lib-label">Input Key Mappings (in)</div>
+              <div className="pd-insp-group">
+                <div className="pd-lib-label">Input Key Mappings (in)</div>
                 {Object.values(
                   getElementBlackboard(project, selectedChild.ref)
                 ).map((ck) => {
@@ -1001,12 +1001,12 @@ export function PlanDesigner({
                     (pk) => ck.type === "std::any" || pk.type === ck.type
                   );
                   return (
-                    <div key={ck.name} className="ad-mapping-row">
-                      <span className="ad-mono ad-small">
+                    <div key={ck.name} className="pd-mapping-row">
+                      <span className="pd-mono pd-small">
                         {ck.name} ({ck.type})
                       </span>
                       {!canMutateGraph ? (
-                        <span className="ad-mono ad-small">
+                        <span className="pd-mono pd-small">
                           {current
                             ? current.kind === "value"
                               ? `=${current.value}`
@@ -1068,18 +1068,18 @@ export function PlanDesigner({
                 })}
               </div>
 
-              <div className="ad-insp-group">
-                <div className="ad-lib-label">Output Key Mappings (out)</div>
+              <div className="pd-insp-group">
+                <div className="pd-lib-label">Output Key Mappings (out)</div>
                 {Object.entries(selectedChild.out).map(
                   ([parentKey, childKey]) => (
-                    <div key={parentKey} className="ad-mapping-row">
-                      <span className="ad-mono ad-small">
+                    <div key={parentKey} className="pd-mapping-row">
+                      <span className="pd-mono pd-small">
                         {parentKey} ⇠ {childKey}
                       </span>
                       {canMutateGraph ? (
                         <button
                           type="button"
-                          className="ad-mini-btn"
+                          className="pd-mini-btn"
                           onClick={() =>
                             commitProject(
                               setChildOutMapping(
@@ -1102,24 +1102,24 @@ export function PlanDesigner({
               </div>
             </div>
           ) : selectedTransition ? (
-            <div className="ad-insp-body">
-              <div className="ad-insp-title">
+            <div className="pd-insp-body">
+              <div className="pd-insp-title">
                 Transition: {selectedTransition.from} → {selectedTransition.to}
               </div>
               {selectedTransition.condition ? (
-                <div className="ad-insp-group">
-                  <div className="ad-lib-label">Condition</div>
-                  <div className="ad-mono">{selectedTransition.condition}</div>
+                <div className="pd-insp-group">
+                  <div className="pd-lib-label">Condition</div>
+                  <div className="pd-mono">{selectedTransition.condition}</div>
                   {selectedTransitionCond?.expr ? (
-                    <code className="ad-expr-box">
+                    <code className="pd-expr-box">
                       {selectedTransitionCond.expr}
                     </code>
                   ) : null}
                 </div>
               ) : null}
               {selectedTransition.expr !== undefined ? (
-                <div className="ad-insp-group">
-                  <label className="ad-lib-label">Inline Expression</label>
+                <div className="pd-insp-group">
+                  <label className="pd-lib-label">Inline Expression</label>
                   <input
                     type="text"
                     value={selectedTransition.expr}
@@ -1142,7 +1142,7 @@ export function PlanDesigner({
               {canMutateGraph ? (
                 <button
                   type="button"
-                  className="ad-btn ad-btn-danger"
+                  className="pd-btn pd-btn-danger"
                   onClick={() => {
                     commitProject(
                       deleteTransition(
@@ -1159,14 +1159,14 @@ export function PlanDesigner({
               ) : null}
             </div>
           ) : selectedEntryPoint && selection?.kind === "entryPoint" ? (
-            <div className="ad-insp-body">
-              <div className="ad-insp-title">
+            <div className="pd-insp-body">
+              <div className="pd-insp-title">
                 Entry Point: {selectedEntryPoint.task}
               </div>
-              <p className="ad-small">
+              <p className="pd-small">
                 Initial state: <strong>{selectedEntryPoint.state}</strong>
               </p>
-              <p className="ad-small">
+              <p className="pd-small">
                 Cardinality: [{selectedEntryPoint.min}..
                 {selectedEntryPoint.max >= ALICA_INT_MAX
                   ? "∞"
@@ -1176,7 +1176,7 @@ export function PlanDesigner({
               {canMutateGraph ? (
                 <button
                   type="button"
-                  className="ad-btn ad-btn-danger"
+                  className="pd-btn pd-btn-danger"
                   onClick={() => {
                     commitProject(
                       deleteEntryPoint(
@@ -1194,9 +1194,9 @@ export function PlanDesigner({
             </div>
           ) : (
             /* Default: Plan inspector */
-            <div className="ad-insp-body">
-              <div className="ad-insp-title">Plan: {activePlan.name}</div>
-              <p className="ad-muted ad-small">
+            <div className="pd-insp-body">
+              <div className="pd-insp-title">Plan: {activePlan.name}</div>
+              <p className="pd-muted pd-small">
                 {activePlan.master ? "Master plan" : "Sub-plan"} ·{" "}
                 {Object.keys(activePlan.states).length} states ·{" "}
                 {activePlan.transitions.length} transitions
@@ -1204,9 +1204,9 @@ export function PlanDesigner({
 
               {canMutateGraph ? (
                 <>
-                  <div className="ad-insp-group">
-                    <div className="ad-lib-label">Add State</div>
-                    <div className="ad-row">
+                  <div className="pd-insp-group">
+                    <div className="pd-lib-label">Add State</div>
+                    <div className="pd-row">
                       <input
                         type="text"
                         value={newStateName}
@@ -1215,7 +1215,7 @@ export function PlanDesigner({
                       />
                       <button
                         type="button"
-                        className="ad-btn"
+                        className="pd-btn"
                         disabled={!newStateName.trim()}
                         onClick={() => {
                           commitProject(
@@ -1229,8 +1229,8 @@ export function PlanDesigner({
                     </div>
                   </div>
 
-                  <div className="ad-insp-group">
-                    <div className="ad-lib-label">Add Entry Point</div>
+                  <div className="pd-insp-group">
+                    <div className="pd-lib-label">Add Entry Point</div>
                     <input
                       type="text"
                       value={newEpTask}
@@ -1250,7 +1250,7 @@ export function PlanDesigner({
                     </select>
                     <button
                       type="button"
-                      className="ad-btn"
+                      className="pd-btn"
                       disabled={
                         !newEpTask.trim() ||
                         !initialStateChoices.includes(newEpState)
@@ -1271,19 +1271,19 @@ export function PlanDesigner({
                     </button>
                   </div>
 
-                  <div className="ad-insp-group">
-                    <div className="ad-lib-label">
+                  <div className="pd-insp-group">
+                    <div className="pd-lib-label">
                       Blackboard ({Object.keys(activePlan.blackboard).length})
                     </div>
-                    <ul className="ad-lib-list">
+                    <ul className="pd-lib-list">
                       {Object.values(activePlan.blackboard).map((k) => (
-                        <li key={k.name} className="ad-lib-item">
-                          <span className="ad-mono ad-lib-name">
+                        <li key={k.name} className="pd-lib-item">
+                          <span className="pd-mono pd-lib-name">
                             {k.name}: {k.type}
                           </span>
                           <button
                             type="button"
-                            className="ad-mini-btn"
+                            className="pd-mini-btn"
                             onClick={() =>
                               commitProject(
                                 deleteBlackboardKey(
@@ -1299,7 +1299,7 @@ export function PlanDesigner({
                         </li>
                       ))}
                     </ul>
-                    <div className="ad-row">
+                    <div className="pd-row">
                       <input
                         type="text"
                         value={newKeyName}
@@ -1317,7 +1317,7 @@ export function PlanDesigner({
                       </select>
                       <button
                         type="button"
-                        className="ad-btn"
+                        className="pd-btn"
                         disabled={!newKeyName.trim()}
                         onClick={() => {
                           commitProject(
@@ -1334,9 +1334,9 @@ export function PlanDesigner({
                     </div>
                   </div>
 
-                  <div className="ad-insp-group">
-                    <div className="ad-lib-label">Rename Plan Project-Wide</div>
-                    <div className="ad-row">
+                  <div className="pd-insp-group">
+                    <div className="pd-lib-label">Rename Plan Project-Wide</div>
+                    <div className="pd-row">
                       <input
                         type="text"
                         value={renameDraft}
@@ -1345,7 +1345,7 @@ export function PlanDesigner({
                       />
                       <button
                         type="button"
-                        className="ad-btn"
+                        className="pd-btn"
                         disabled={!renameDraft.trim()}
                         onClick={() => {
                           const nextName = renameDraft.trim();
@@ -1378,21 +1378,21 @@ export function PlanDesigner({
       </div>
 
       {/* Bottom Problems pane */}
-      <div className="ad-problems">
-        <div className="ad-problems-header">
+      <div className="pd-problems">
+        <div className="pd-problems-header">
           <strong>Problems ({allFindings.length})</strong>
         </div>
         {allFindings.length === 0 ? (
-          <div className="ad-muted ad-small ad-problems-empty">
+          <div className="pd-muted pd-small pd-problems-empty">
             No problems detected.
           </div>
         ) : (
-          <ul className="ad-problems-list">
+          <ul className="pd-problems-list">
             {allFindings.map((f, idx) => (
               <li key={idx}>
                 <button
                   type="button"
-                  className={`ad-problem-row ad-problem-${f.severity}`}
+                  className={`pd-problem-row pd-problem-${f.severity}`}
                   onClick={() => {
                     if (f.plan && ownHas(project?.plans, f.plan)) {
                       openPlan(f.plan);
@@ -1413,8 +1413,8 @@ export function PlanDesigner({
                     }
                   }}
                 >
-                  <span className="ad-problem-sev">{f.severity}</span>
-                  <code className="ad-problem-code">{f.code}</code>
+                  <span className="pd-problem-sev">{f.severity}</span>
+                  <code className="pd-problem-code">{f.code}</code>
                   <span>{f.message}</span>
                 </button>
               </li>

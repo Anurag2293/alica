@@ -247,16 +247,16 @@ export function PlanCanvas({
   }, [plan.transitions]);
 
   return (
-    <div className="ad-canvas-wrap">
-      <div className="ad-plan-header">
+    <div className="pd-canvas-wrap">
+      <div className="pd-plan-header">
         <span
-          className="ad-plan-badge"
+          className="pd-plan-badge"
           style={{ borderColor: KIND_COLOR.plan }}
         >
           {plan.master ? "Master Plan" : "Plan"}: <strong>{plan.name}</strong>
         </span>
         {plan.pre ? (
-          <span className="ad-cond-chip">
+          <span className="pd-cond-chip">
             pre:{" "}
             <code>
               {plan.pre.condition ?? plan.pre.expr ?? plan.pre.library}
@@ -264,7 +264,7 @@ export function PlanCanvas({
           </span>
         ) : null}
         {plan.runtime ? (
-          <span className="ad-cond-chip">
+          <span className="pd-cond-chip">
             runtime:{" "}
             <code>
               {plan.runtime.condition ??
@@ -274,7 +274,7 @@ export function PlanCanvas({
           </span>
         ) : null}
         {plan.utilityThreshold !== undefined ? (
-          <span className="ad-cond-chip">
+          <span className="pd-cond-chip">
             utility ≥ {plan.utilityThreshold}
           </span>
         ) : null}
@@ -282,7 +282,7 @@ export function PlanCanvas({
 
       <svg
         ref={svgRef}
-        className="ad-canvas-svg"
+        className="pd-canvas-svg"
         width={canvasBounds.width}
         height={canvasBounds.height}
         viewBox={`0 0 ${canvasBounds.width} ${canvasBounds.height}`}
@@ -295,7 +295,7 @@ export function PlanCanvas({
       >
         <defs>
           <marker
-            id="ad-arrow"
+            id="pd-arrow"
             viewBox="0 0 10 10"
             refX="9"
             refY="5"
@@ -306,7 +306,7 @@ export function PlanCanvas({
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
           </marker>
           <marker
-            id="ad-arrow-selected"
+            id="pd-arrow-selected"
             viewBox="0 0 10 10"
             refX="9"
             refY="5"
@@ -317,7 +317,7 @@ export function PlanCanvas({
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
           </marker>
           <pattern
-            id="ad-grid"
+            id="pd-grid"
             width="20"
             height="20"
             patternUnits="userSpaceOnUse"
@@ -326,7 +326,7 @@ export function PlanCanvas({
           </pattern>
         </defs>
 
-        <rect width="100%" height="100%" fill="url(#ad-grid)" />
+        <rect width="100%" height="100%" fill="url(#pd-grid)" />
 
         {/* Entry point -> initial state wires */}
         {plan.entryPoints.map((ep, idx) => {
@@ -346,7 +346,7 @@ export function PlanCanvas({
               stroke="#0ea5e9"
               strokeWidth={2}
               strokeDasharray="5 3"
-              markerEnd="url(#ad-arrow)"
+              markerEnd="url(#pd-arrow)"
             />
           );
         })}
@@ -416,7 +416,7 @@ export function PlanCanvas({
           return (
             <g
               key={tr.id}
-              className="ad-transition-group"
+              className="pd-transition-group"
               onClick={(e) => {
                 e.stopPropagation();
                 onSelect({
@@ -432,7 +432,7 @@ export function PlanCanvas({
                 stroke={isSelected ? "#f59e0b" : "#64748b"}
                 strokeWidth={isSelected ? 2.6 : 1.8}
                 markerEnd={
-                  isSelected ? "url(#ad-arrow-selected)" : "url(#ad-arrow)"
+                  isSelected ? "url(#pd-arrow-selected)" : "url(#pd-arrow)"
                 }
               />
               {syncName ? (
@@ -502,7 +502,7 @@ export function PlanCanvas({
               key={`ep-${ep.key}`}
               data-ep-key={ep.key}
               transform={`translate(${pos.x}, ${pos.y})`}
-              className="ad-draggable"
+              className="pd-draggable"
               onPointerDown={(e) => startDrag(e, "entryPoint", ep.key, pos)}
               onClick={(e) => {
                 e.stopPropagation();
@@ -584,7 +584,7 @@ export function PlanCanvas({
               ) : null}
 
               <g
-                className="ad-draggable"
+                className="pd-draggable"
                 onPointerDown={(e) => startDrag(e, "state", st.name, pos)}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -691,7 +691,7 @@ export function PlanCanvas({
                   <g
                     key={`${st.name}-child-${cIdx}`}
                     transform={`translate(${-CHILD_WIDTH / 2}, ${rowY})`}
-                    className="ad-child-row"
+                    className="pd-child-row"
                     onClick={(e) => {
                       e.stopPropagation();
                       onSelect({

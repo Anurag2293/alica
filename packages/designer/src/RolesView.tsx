@@ -32,12 +32,12 @@ export function RolesView({
   const roles = Object.values(project.roles);
 
   return (
-    <div className="ad-roles">
-      <div className="ad-roles-bar">
+    <div className="pd-roles">
+      <div className="pd-roles-bar">
         <h3>
           Role × Task Priorities (<code>{project.roleSetName}</code>)
         </h3>
-        <label className="ad-checkbox">
+        <label className="pd-checkbox">
           <input
             type="checkbox"
             checked={filterToPlan}
@@ -48,9 +48,9 @@ export function RolesView({
       </div>
 
       {roles.length === 0 || tasks.length === 0 ? (
-        <p className="ad-muted">No roles or tasks to display.</p>
+        <p className="pd-muted">No roles or tasks to display.</p>
       ) : (
-        <table className="ad-roles-table">
+        <table className="pd-roles-table">
           <thead>
             <tr>
               <th>Role</th>
@@ -63,7 +63,7 @@ export function RolesView({
             {roles.map((role) => (
               <tr key={role.name}>
                 <td>
-                  <span className="ad-role-dot" />
+                  <span className="pd-role-dot" />
                   <strong>{role.name}</strong>
                 </td>
                 {tasks.map((task) => {
@@ -84,11 +84,11 @@ export function RolesView({
                   return (
                     <td key={task}>
                       {readOnly ? (
-                        <span className="ad-mono">{displayVal.toFixed(2)}</span>
+                        <span className="pd-mono">{displayVal.toFixed(2)}</span>
                       ) : (
                         <input
                           type="number"
-                          className="ad-prio-input"
+                          className="pd-prio-input"
                           min={0}
                           max={1}
                           step={0.05}
